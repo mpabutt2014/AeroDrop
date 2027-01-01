@@ -39,6 +39,7 @@ jobs:
         run: |
           python tests/test_aerodrop.py
           python tests/test_bootstrapper.py
+          python tests/test_direct_mode.py
 
       - name: Build standalone single-window runner (AeroDrop.exe)
         env:

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AeroDrop — Secure Local Sharing for Windows</title>
+  <title>AeroDrop v2.0 — Local &amp; Offline Direct AirDrop for Windows</title>
   <link rel="stylesheet" href="/static/desktop.css" />
 </head>
 <body>
@@ -21,9 +21,9 @@
         <div>
           <div class="brand-row">
             <span class="brand-title">AeroDrop</span>
-            <span class="shield-pill" title="Session tokens, PIN lockout, and SHA-256 verification active">
+            <span class="shield-pill" title="HttpOnly cookie auth, PIN lockout, and E2E SHA-256 verification active">
               <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-              <span>Secured</span>
+              <span>v2.0 Secured</span>
             </span>
           </div>
           <div class="brand-sub">
@@ -36,6 +36,11 @@
       </div>
 
       <div class="topbar-actions">
+        <select id="receiving-mode-select" class="select-input select-sm" title="AirDrop Receiving Privacy Mode">
+          <option value="everyone">Receiving: Everyone</option>
+          <option value="paired_only">Receiving: Paired Only</option>
+          <option value="off">Receiving: Off</option>
+        </select>
         <button class="btn btn-ghost btn-icon-only" id="btn-theme" title="Switch Light / Dark theme">
           <svg id="theme-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
@@ -66,7 +71,7 @@
           <div class="radar-ring ring-3"></div>
           <div class="radar-ring ring-2"></div>
           <div class="radar-ring ring-1"></div>
-          <div class="radar-sweep"></div>
+          <div class="radar-sweep" id="radar-sweep"></div>
 
           <!-- Center self node -->
           <div class="self-node">
@@ -78,15 +83,14 @@
               </svg>
             </div>
             <div class="self-label" id="radar-self-name">This PC</div>
-            <div class="self-sub">Ready on local Wi-Fi</div>
+            <div class="self-sub" id="radar-self-status">Ready on local Wi-Fi</div>
           </div>
 
-          <!-- Dynamic peer PC & connected phone bubbles -->
           <div class="device-orbit" id="device-orbit"></div>
         </div>
 
         <div class="radar-empty-hint" id="radar-empty-hint">
-          Listening for nearby AeroDrop PCs · Scan the QR code to connect your iPhone or Android
+          Listening for nearby AeroDrop PCs · Use Same Wi-Fi or Direct Mode (No Wi-Fi) on the right
         </div>
 
         <!-- Bottom Quick Share Dock -->
@@ -94,7 +98,7 @@
           <div class="share-dock-header">
             <div>
               <div class="dock-title">Ready for Phone Download</div>
-              <div class="dock-sub" id="shared-count-sub">Drag files here or pick files (zero-copy) to share instantly</div>
+              <div class="dock-sub" id="shared-count-sub">Drag files here, pick files (zero-copy), or right-click any file in Explorer</div>
             </div>
             <div class="dock-actions">
               <button class="btn btn-primary" id="btn-pick-files">
@@ -104,6 +108,16 @@
               <button class="btn btn-ghost btn-sm" id="btn-clear-shared" style="display:none;">Clear All</button>
             </div>
           </div>
+
+          <!-- Live Drag-and-Drop Staging Progress Bar -->
+          <div class="staging-bar" id="staging-bar" style="display:none;">
+            <div class="staging-top">
+              <span id="staging-label">Preparing file...</span>
+              <button class="btn btn-danger btn-sm" id="btn-cancel-staging">Cancel</button>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="staging-fill" style="width:0%"></div></div>
+          </div>
+
           <div class="shared-strip" id="shared-strip"></div>
         </div>
       </section>
@@ -120,41 +134,91 @@
           </button>
         </div>
 
-        <!-- Tab 1: Pair Phone -->
+        <!-- Tab 1: Pair Phone (Same Wi-Fi OR Direct Mode No Wi-Fi!) -->
         <div class="tab-pane active" id="pane-pair">
-          <div class="qr-card">
-            <div class="qr-wrapper" id="qr-container"></div>
-            <div class="qr-caption">Scan with iPhone or Android Camera — no phone app needed</div>
+          <div class="mode-switch">
+            <button class="mode-btn active" id="mode-wifi-btn">Same Wi-Fi</button>
+            <button class="mode-btn" id="mode-direct-btn">Direct (No Wi-Fi)</button>
           </div>
 
-          <div class="pair-details">
-            <div class="detail-row">
-              <span class="detail-label">One-Time PIN</span>
-              <div class="pin-group">
-                <code class="pin-code" id="pin-display">------</code>
-                <button class="icon-btn" id="btn-regen-pin" title="Regenerate PIN & revoke all active phone sessions">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-                </button>
-              </div>
+          <!-- Same Wi-Fi View -->
+          <div id="view-wifi-mode">
+            <div class="qr-card">
+              <div class="qr-wrapper" id="qr-container"></div>
+              <div class="qr-caption">Scan with iPhone or Android Camera — no phone app needed</div>
             </div>
 
-            <div class="detail-row">
-              <span class="detail-label">Local URL</span>
-              <div class="url-group">
-                <code class="url-code" id="url-display">http://...</code>
-                <button class="icon-btn" id="btn-copy-url" title="Copy direct pairing link">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                </button>
+            <div class="pair-details">
+              <div class="detail-row">
+                <span class="detail-label">One-Time PIN</span>
+                <div class="pin-group">
+                  <code class="pin-code" id="pin-display">------</code>
+                  <button class="icon-btn" id="btn-regen-pin" title="Regenerate PIN & revoke all active phone sessions">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                  </button>
+                </div>
               </div>
-            </div>
 
-            <div class="detail-row" id="adapter-row" style="display:none;">
-              <span class="detail-label">Wi-Fi Adapter</span>
-              <select id="adapter-select" class="select-input"></select>
+              <div class="detail-row">
+                <span class="detail-label">Local URL</span>
+                <div class="url-group">
+                  <code class="url-code" id="url-display">http://...</code>
+                  <button class="icon-btn" id="btn-copy-url" title="Copy direct pairing link">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="detail-row" id="adapter-row" style="display:none;">
+                <span class="detail-label">Wi-Fi Adapter</span>
+                <select id="adapter-select" class="select-input"></select>
+              </div>
             </div>
           </div>
 
-          <!-- Connected Paired Phones List (with Kick/Revoke) -->
+          <!-- Direct Mode (Zero Wi-Fi Router / 100% Offline) View -->
+          <div id="view-direct-mode" style="display:none;">
+            <div class="direct-idle-card" id="direct-idle-card">
+              <div class="direct-badge">100% Offline · No Router Needed</div>
+              <h3>AeroDrop Direct Mode</h3>
+              <p>Creates a private Wi-Fi Direct network straight from your laptop so an iPhone or Android can connect and beam files with <strong>zero Wi-Fi router</strong> and <strong>zero phone apps</strong>.</p>
+              <button class="btn btn-primary btn-full" id="btn-start-direct">Start Direct Mode</button>
+              <div class="direct-err" id="direct-error"></div>
+            </div>
+
+            <div class="direct-active-card" id="direct-active-card" style="display:none;">
+              <div class="direct-active-head">
+                <span class="direct-live-pill">● Direct SoftAP Active</span>
+                <button class="btn btn-danger btn-sm" id="btn-stop-direct">Stop</button>
+              </div>
+
+              <div class="direct-qr-steps">
+                <div class="direct-step-box">
+                  <div class="step-tag">Step 1 · Join Offline Network</div>
+                  <div class="qr-wrapper qr-sm" id="direct-wifi-qr"></div>
+                  <div class="qr-caption">Point iPhone Camera here → tap <strong>Join</strong></div>
+                </div>
+                <div class="direct-step-box">
+                  <div class="step-tag">Step 2 · Open &amp; Auto-Pair</div>
+                  <div class="qr-wrapper qr-sm" id="direct-pair-qr"></div>
+                  <div class="qr-caption">Scan once joined (or enter PIN <code id="direct-pin-inline">------</code>)</div>
+                </div>
+              </div>
+
+              <div class="pair-details" style="margin-top:10px;">
+                <div class="detail-row">
+                  <span class="detail-label">Network</span>
+                  <code class="url-code" id="direct-ssid-val">---</code>
+                </div>
+                <div class="detail-row">
+                  <span class="detail-label">Password</span>
+                  <code class="url-code" id="direct-pass-val">---</code>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Connected Paired Phones List -->
           <div class="connected-section" id="connected-phones-section" style="display:none;">
             <div class="section-mini-title">Paired Devices</div>
             <div id="connected-phones-list" class="connected-list"></div>
@@ -163,8 +227,8 @@
           <div class="tip-box">
             <div class="tip-row">
               <div>
-                <strong>Same Wi-Fi required</strong>
-                <span>If your phone can't load the link, allow AeroDrop through Windows Firewall.</span>
+                <strong>Firewall Ready?</strong>
+                <span>Allow AeroDrop on Private Wi-Fi &amp; Direct Mode subnet once.</span>
               </div>
               <button class="btn btn-ghost btn-sm" id="btn-firewall-quick">Allow Firewall</button>
             </div>
@@ -207,6 +271,7 @@
       <p class="offer-subtitle" id="offer-subtitle">Someone wants to share files</p>
       <div class="offer-files" id="offer-files"></div>
       <div class="modal-actions">
+        <button class="btn btn-ghost btn-sm" id="btn-offer-block" title="Block this IP from sending future offers">Block IP</button>
         <button class="btn btn-danger" id="btn-offer-decline">Decline</button>
         <button class="btn btn-success" id="btn-offer-accept">Accept</button>
       </div>
@@ -243,8 +308,12 @@
         <input type="checkbox" id="setting-sound" />
         <span>Play notification chime on incoming drops</span>
       </label>
+      <label class="toggle-row">
+        <input type="checkbox" id="setting-tray" />
+        <span>Keep AeroDrop running in System Tray when window closes</span>
+      </label>
       <div class="security-summary">
-        <strong>Security Active:</strong> 256-bit ephemeral session tokens · 5-attempt PIN lockout · SHA-256 integrity checks
+        <strong>Security Active:</strong> HttpOnly cookie + 256-bit tokens · 5-attempt PIN lockout · E2E SHA-256 · Peer rate-limiting
       </div>
       <div class="modal-actions-split">
         <button class="btn btn-ghost btn-sm" id="btn-firewall-settings">Configure Firewall</button>

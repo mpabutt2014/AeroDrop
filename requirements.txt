@@ -4,3 +4,5 @@ websockets
 httpx
 segno
 aiofiles
+pystray
+pillow

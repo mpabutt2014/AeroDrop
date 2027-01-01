@@ -1,4 +1,4 @@
-"""Hardened transfer manager: streaming uploads/downloads, SHA-256 verification, offers, shared queue, and PC-to-PC sender."""
+"""Hardened transfer manager: streaming uploads/downloads, honest E2E SHA-256 verification, offer TTL, and disk-space guards."""
 
 from __future__ import annotations
 
@@ -29,6 +29,12 @@ RESERVED_WINDOWS_NAMES = {
 }
 
 CHUNK_SIZE = 512 * 1024  # 512 KB streaming chunks for fast LAN throughput
+OFFER_TTL_SECONDS = 600.0  # 10-minute max lifetime for accepted upload tokens
+DISK_SAFETY_MARGIN_BYTES = 50 * 1024 * 1024  # Keep at least 50 MB free
+
+
+class InsufficientStorageError(OSError):
+    """Raised when destination drive lacks enough free space for an incoming transfer."""
 
 
 def sanitize_filename(name: str) -> str:
@@ -149,7 +155,7 @@ class TransferRecord:
     status: str = "active"  # pending | active | done | error | declined
     saved_path: Optional[str] = None
     sha256: Optional[str] = None
-    sha256_verified: bool = False
+    sha256_verified: bool = False  # True ONLY when sender-supplied SHA-256 matched!
     error: Optional[str] = None
     timestamp: float = field(default_factory=time.time)
 
@@ -189,6 +195,13 @@ class IncomingOffer:
     decision: Optional[str] = None
     upload_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     created_at: float = field(default_factory=time.time)
+    accepted_at: float = 0.0
+    files_received: int = 0
+
+    def is_expired(self, now: Optional[float] = None) -> bool:
+        t = now if now is not None else time.time()
+        ref = self.accepted_at or self.created_at
+        return (t - ref) > OFFER_TTL_SECONDS
 
     def to_dict(self) -> dict:
         return {
@@ -223,7 +236,7 @@ class TextDrop:
 
 
 class TransferManager:
-    """Coordinates streaming transfers, SHA-256 verification, mobile clients, offers, and text drops."""
+    """Coordinates streaming transfers, E2E SHA-256 verification, bounded offer TTLs, and disk safety."""
 
     def __init__(
         self,
@@ -366,13 +379,24 @@ class TransferManager:
             status=status,
         )
         self.transfers[rec.transfer_id] = rec
+        # Keep in-memory history bounded
+        if len(self.transfers) > 120:
+            oldest = sorted(self.transfers.values(), key=lambda x: x.timestamp)[:-80]
+            for item in oldest:
+                self.transfers.pop(item.transfer_id, None)
         await self._notify_desktop({"type": "transfer_update", "transfer": rec.to_dict()})
         return rec
 
     async def update_transfer(self, rec: TransferRecord) -> None:
         await self._notify_desktop({"type": "transfer_update", "transfer": rec.to_dict()})
 
-    # --- Incoming Offers (Accept / Decline) ---
+    # --- Incoming Offers (with TTL & Auto-Cleanup) ---
+
+    def prune_expired_offers(self) -> None:
+        now = time.time()
+        expired = [oid for oid, o in self.accepted_offers.items() if o.is_expired(now)]
+        for oid in expired:
+            self.accepted_offers.pop(oid, None)
 
     async def create_offer(
         self,
@@ -382,7 +406,8 @@ class TransferManager:
         files: List[dict],
         auto_accept: bool = False,
     ) -> IncomingOffer:
-        total_size = sum(int(f.get("size", 0)) for f in files)
+        self.prune_expired_offers()
+        total_size = sum(max(0, int(f.get("size", 0) or 0)) for f in files)
         offer = IncomingOffer(
             offer_id=uuid.uuid4().hex[:12],
             sender_name=sender_name,
@@ -393,6 +418,7 @@ class TransferManager:
         )
         if auto_accept:
             offer.decision = "accepted"
+            offer.accepted_at = time.time()
             offer.decision_event.set()
             self.accepted_offers[offer.offer_id] = offer
             return offer
@@ -407,6 +433,7 @@ class TransferManager:
             return False
         offer.decision = "accepted" if accept else "declined"
         if accept:
+            offer.accepted_at = time.time()
             self.accepted_offers[offer.offer_id] = offer
         offer.decision_event.set()
         await self._notify_desktop(
@@ -415,10 +442,16 @@ class TransferManager:
         return True
 
     def validate_offer_token(self, offer_id: str, token: str) -> Optional[IncomingOffer]:
+        self.prune_expired_offers()
         offer = self.accepted_offers.get(offer_id)
         if offer and secrets.compare_digest(offer.upload_token, token or ""):
             return offer
         return None
+
+    def mark_offer_file_completed(self, offer: IncomingOffer) -> None:
+        offer.files_received += 1
+        if offer.files_received >= max(1, len(offer.files)):
+            self.accepted_offers.pop(offer.offer_id, None)
 
     # --- Clipboard / Text Drops ---
 
@@ -447,7 +480,7 @@ class TransferManager:
     def list_text_drops(self) -> List[dict]:
         return [d.to_dict() for d in self.text_drops]
 
-    # --- Stream Incoming File to Disk with Live SHA-256 Verification ---
+    # --- Stream Incoming File to Disk with Disk Guard & Honest E2E SHA-256 ---
 
     async def save_stream_to_disk(
         self,
@@ -459,6 +492,19 @@ class TransferManager:
         expected_sha256: Optional[str] = None,
     ) -> TransferRecord:
         save_dir = self.config.ensure_save_dir()
+
+        # Pre-flight free disk space check
+        try:
+            free_bytes = shutil.disk_usage(save_dir).free
+            if expected_size > 0 and (expected_size + DISK_SAFETY_MARGIN_BYTES) > free_bytes:
+                raise InsufficientStorageError(
+                    f"Not enough free disk space in {save_dir} ({free_bytes // (1024*1024)} MB free)"
+                )
+        except InsufficientStorageError:
+            raise
+        except OSError:
+            pass
+
         final_path = unique_destination(save_dir, filename)
         part_path = final_path.with_name(f".{final_path.name}.{uuid.uuid4().hex[:6]}.part")
 
@@ -505,7 +551,8 @@ class TransferManager:
                     raise ValueError(rec.error)
                 rec.sha256_verified = True
             else:
-                rec.sha256_verified = True  # Computed and recorded locally
+                # Recorded locally, but not end-to-end verified against a sender digest
+                rec.sha256_verified = False
 
             os.replace(part_path, final_path)
             elapsed = max(0.001, time.monotonic() - start_time)

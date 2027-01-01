@@ -29,6 +29,7 @@ HIDDEN_IMPORTS = [
     "uvicorn.protocols.websockets.auto",
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
+    "pystray._win32",
 ]
 
 
@@ -77,6 +78,8 @@ def main() -> None:
         "--name", "AeroDropApp",
         "--icon", "assets/aerodrop.ico",
         "--add-data", "static;static",
+        "--add-data", "assets/aerodrop.png;assets",
+        "--add-data", "assets/aerodrop.ico;assets",
     ]
     for imp in HIDDEN_IMPORTS:
         stage1_cmd.extend(["--hidden-import", imp])

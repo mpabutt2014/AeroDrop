@@ -1,4 +1,4 @@
-/* AeroDrop Hardened Mobile Companion (Ephemeral Token Auth + Streaming Uploads) */
+/* AeroDrop v2.0 Mobile Companion (HttpOnly Cookies, E2E SHA-256, Heartbeat & iOS Recovery) */
 
 const mState = {
   token: "",
@@ -10,6 +10,7 @@ const mState = {
   sharedFiles: [],
   textDrops: [],
   ws: null,
+  heartbeatTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -44,15 +45,82 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.remove("show"), 2800);
 }
 
+/* ---------- Lightweight Pure-JS SHA-256 (works over HTTP without crypto.subtle!) ---------- */
+function sha256Bytes(bytes) {
+  const K = new Uint32Array([
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ]);
+  const H = new Uint32Array([
+    0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+  ]);
+  const len = bytes.length;
+  const bitLenHi = Math.floor((len * 8) / 0x100000000);
+  const bitLenLo = (len * 8) >>> 0;
+  const paddedLen = ((len + 9 + 63) & ~63);
+  const msg = new Uint8Array(paddedLen);
+  msg.set(bytes);
+  msg[len] = 0x80;
+  const dv = new DataView(msg.buffer);
+  dv.setUint32(paddedLen - 8, bitLenHi, false);
+  dv.setUint32(paddedLen - 4, bitLenLo, false);
+
+  const W = new Uint32Array(64);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((W[i-15] >>> 7) | (W[i-15] << 25)) ^ ((W[i-15] >>> 18) | (W[i-15] << 14)) ^ (W[i-15] >>> 3);
+      const s1 = ((W[i-2] >>> 17) | (W[i-2] << 15)) ^ ((W[i-2] >>> 19) | (W[i-2] << 13)) ^ (W[i-2] >>> 10);
+      W[i] = (W[i-16] + s0 + W[i-7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ ((~e) & g);
+      const temp1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+  }
+  return Array.from(H).map((x) => x.toString(16).padStart(8, "0")).join("");
+}
+
+async function computeE2eSha256(file) {
+  // Compute client-side SHA-256 for files up to 50 MB so mobile memory stays snappy
+  if (file.size > 50 * 1024 * 1024) return null;
+  try {
+    const buf = await file.arrayBuffer();
+    if (window.crypto && window.crypto.subtle) {
+      const hashBuf = await window.crypto.subtle.digest("SHA-256", buf);
+      return Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    return sha256Bytes(new Uint8Array(buf));
+  } catch (_) {
+    return null;
+  }
+}
+
 function showLockScreen(message = "") {
   sessionStorage.removeItem("aerodrop_token");
   mState.token = "";
+  clearInterval(mState.heartbeatTimer);
   $("mobile-app").style.display = "none";
   $("pin-screen").style.display = "flex";
   $("pin-error").textContent = message;
 }
 
-/* ---------- Secure PIN -> Token Exchange ---------- */
+/* ---------- Secure PIN -> HttpOnly Cookie + Token Exchange ---------- */
 
 async function exchangePinForToken(pin) {
   const cleanPin = (pin || "").replace(/\D/g, "");
@@ -64,6 +132,7 @@ async function exchangePinForToken(pin) {
 
   const res = await fetch("/api/mobile/auth", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ pin: cleanPin, name: mState.deviceName }),
   });
@@ -96,16 +165,14 @@ async function exchangePinForToken(pin) {
   enterPairedApp();
 }
 
-async function resumeWithToken(token) {
-  const res = await fetch("/api/mobile/info", {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+async function resumeSession() {
+  const headers = mState.token ? { Authorization: `Bearer ${mState.token}` } : {};
+  const res = await fetch("/api/mobile/info", { credentials: "same-origin", headers });
   if (!res.ok) {
     showLockScreen("");
     return false;
   }
   const data = await res.json();
-  mState.token = token;
   mState.clientId = data.client_id;
   mState.pcName = data.pc_name;
   mState.deviceName = data.device_name;
@@ -128,20 +195,27 @@ function enterPairedApp() {
 }
 
 function connectMobileWS() {
+  clearInterval(mState.heartbeatTimer);
   if (mState.ws) {
-    try { mState.ws.close(); } catch (_) {}
+    try { mState.ws.onclose = null; mState.ws.close(); } catch (_) {}
   }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${proto}//${location.host}/ws/mobile?token=${encodeURIComponent(mState.token)}`;
-  const ws = new WebSocket(url);
+  const qs = mState.token ? `?token=${encodeURIComponent(mState.token)}` : "";
+  const ws = new WebSocket(`${proto}//${location.host}/ws/mobile${qs}`);
   mState.ws = ws;
 
   ws.onopen = () => {
     $("m-status-dot").classList.remove("offline");
     $("m-status-text").textContent = "Verified session · Local Wi-Fi";
+    mState.heartbeatTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: "ping" })); } catch (_) {}
+      }
+    }, 15000);
   };
 
   ws.onclose = (ev) => {
+    clearInterval(mState.heartbeatTimer);
     $("m-status-dot").classList.add("offline");
     if (ev.code === 4001) {
       showLockScreen("PIN was changed on PC. Enter the new PIN or rescan QR.");
@@ -153,8 +227,8 @@ function connectMobileWS() {
     }
     $("m-status-text").textContent = "Reconnecting...";
     setTimeout(() => {
-      if (mState.token) connectMobileWS();
-    }, 2000);
+      if ($("mobile-app").style.display !== "none") connectMobileWS();
+    }, 1800);
   };
 
   ws.onmessage = (evt) => {
@@ -178,10 +252,19 @@ function connectMobileWS() {
   };
 }
 
+// Recover instantly when returning from iOS Photos / Files picker or screen wake
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && $("mobile-app").style.display !== "none") {
+    refreshSharedFiles();
+    if (!mState.ws || mState.ws.readyState !== WebSocket.OPEN) {
+      connectMobileWS();
+    }
+  }
+});
+
 async function refreshSharedFiles() {
-  const res = await fetch("/api/mobile/shared", {
-    headers: { Authorization: `Bearer ${mState.token}` },
-  });
+  const headers = mState.token ? { Authorization: `Bearer ${mState.token}` } : {};
+  const res = await fetch("/api/mobile/shared", { credentials: "same-origin", headers });
   if (res.status === 401) {
     showLockScreen("Session expired. Please pair again.");
     return;
@@ -193,14 +276,14 @@ async function refreshSharedFiles() {
   }
 }
 
-/* ---------- Rendering ---------- */
+/* ---------- Rendering (Zero Tokens in Download / Image URLs via HttpOnly Cookie!) ---------- */
 
 function renderShared() {
   const list = $("pc-shared-list");
   const dlAll = $("btn-download-all");
 
   if (mState.sharedFiles.length >= 2) {
-    dlAll.href = `/api/mobile/download-all?token=${encodeURIComponent(mState.token)}`;
+    dlAll.href = "/api/mobile/download-all";
     dlAll.style.display = "inline-block";
   } else {
     dlAll.style.display = "none";
@@ -213,9 +296,9 @@ function renderShared() {
 
   list.innerHTML = mState.sharedFiles
     .map((f) => {
-      const dlUrl = `/api/mobile/download/${encodeURIComponent(f.id)}?token=${encodeURIComponent(mState.token)}`;
+      const dlUrl = `/api/mobile/download/${encodeURIComponent(f.id)}`;
       const thumb = f.is_image
-        ? `<img class="file-thumb" src="${dlUrl}&inline=true" alt="" />`
+        ? `<img class="file-thumb" src="${dlUrl}?inline=true" alt="" />`
         : `<div class="file-thumb">${escapeHtml((f.name.split(".").pop() || "FILE").slice(0, 4).toUpperCase())}</div>`;
       return `
         <div class="file-row">
@@ -270,14 +353,13 @@ function renderTextDrops() {
   });
 }
 
-/* ---------- Streaming File Uploads ---------- */
+/* ---------- Streaming File Uploads with True E2E SHA-256 ---------- */
 
 async function sendFilesToPC(files) {
   if (!files.length) return;
 
-  const infoRes = await fetch("/api/mobile/info", {
-    headers: { Authorization: `Bearer ${mState.token}` },
-  });
+  const headers = mState.token ? { Authorization: `Bearer ${mState.token}` } : {};
+  const infoRes = await fetch("/api/mobile/info", { credentials: "same-origin", headers });
   if (infoRes.status === 401) {
     showLockScreen("Session expired. Please pair again.");
     return;
@@ -294,10 +376,8 @@ async function sendFilesToPC(files) {
     toast("Waiting for Windows PC to accept...");
     const offerRes = await fetch("/api/mobile/offer", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${mState.token}`,
-      },
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({
         sender_name: mState.deviceName,
         files: files.map((f) => ({ name: f.name, size: f.size })),
@@ -320,7 +400,7 @@ async function sendFilesToPC(files) {
     item.innerHTML = `
       <div class="q-top">
         <span class="q-name">${escapeHtml(file.name)}</span>
-        <span class="q-status">0%</span>
+        <span class="q-status">Hashing...</span>
       </div>
       <div class="q-bar"><div class="q-fill" style="width:0%"></div></div>
     `;
@@ -329,15 +409,20 @@ async function sendFilesToPC(files) {
     const statusEl = item.querySelector(".q-status");
     const fillEl = item.querySelector(".q-fill");
 
+    const fileSha = await computeE2eSha256(file);
+    statusEl.textContent = "0%";
+
     await new Promise((resolve) => {
       const xhr = new XMLHttpRequest();
       const started = performance.now();
 
       xhr.open("POST", "/api/mobile/upload");
-      xhr.setRequestHeader("Authorization", `Bearer ${mState.token}`);
+      xhr.withCredentials = true;
+      if (mState.token) xhr.setRequestHeader("Authorization", `Bearer ${mState.token}`);
       xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
       xhr.setRequestHeader("X-File-Size", String(file.size));
       xhr.setRequestHeader("X-Client-Name", encodeURIComponent(mState.deviceName));
+      if (fileSha) xhr.setRequestHeader("X-Content-SHA256", fileSha);
       if (offerId) {
         xhr.setRequestHeader("X-Offer-Id", offerId);
         xhr.setRequestHeader("X-Transfer-Token", uploadToken);
@@ -354,11 +439,11 @@ async function sendFilesToPC(files) {
 
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) {
-          statusEl.textContent = "Verified ✓";
+          statusEl.textContent = fileSha ? "E2E Verified ✓" : "Sent ✓";
           statusEl.classList.add("done");
           fillEl.style.width = "100%";
         } else {
-          statusEl.textContent = xhr.status === 401 ? "Session Expired" : "Failed";
+          statusEl.textContent = xhr.status === 401 ? "Session Expired" : xhr.status === 507 ? "Disk Full" : "Failed";
           statusEl.classList.add("err");
         }
         resolve();
@@ -406,12 +491,11 @@ $("btn-edit-name").addEventListener("click", () => {
 $("btn-m-send-text").addEventListener("click", async () => {
   const text = $("m-text-input").value.trim();
   if (!text) return;
+  const headers = mState.token ? { Authorization: `Bearer ${mState.token}` } : {};
   const res = await fetch("/api/mobile/text", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${mState.token}`,
-    },
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({ text, sender_name: mState.deviceName }),
   });
   if (res.ok) {
@@ -422,18 +506,17 @@ $("btn-m-send-text").addEventListener("click", async () => {
   }
 });
 
-// Auto-pair from QR query param or resume existing session token
 (async function init() {
   const params = new URLSearchParams(location.search);
   const urlPin = params.get("pin");
   const savedToken = sessionStorage.getItem("aerodrop_token");
+  if (savedToken) mState.token = savedToken;
 
   if (urlPin) {
     $("pin-input").value = urlPin;
     await exchangePinForToken(urlPin);
     return;
   }
-  if (savedToken) {
-    await resumeWithToken(savedToken);
-  }
+  // Try HttpOnly cookie or saved session token
+  await resumeSession();
 })();

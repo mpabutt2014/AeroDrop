@@ -1,4 +1,4 @@
-"""AeroDrop — Modern, hardened local AirDrop-style file & text sharing for Windows."""
+"""AeroDrop — Modern, hardened local & offline Direct-Mode AirDrop for Windows."""
 
 __app_name__ = "AeroDrop"
-__version__ = "1.0.0"
+__version__ = "2.0.0"

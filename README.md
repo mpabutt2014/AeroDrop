@@ -1,18 +1,15 @@
-# AeroDrop — Modern, Hardened AirDrop for Windows
+# AeroDrop v2.0 — Modern, Hardened Local & Offline Direct AirDrop for Windows
 
-A fast, zero-cloud, local Wi-Fi file and clipboard sharing desktop app for **Windows PC ↔ iPhone, Android, Mac, and other Windows PCs** — packaged as a **single standalone `AeroDrop.exe`** with zero extra files required.
+A fast, zero-cloud, local Wi-Fi **and 100% Offline Direct Mode** file & clipboard sharing desktop app for **Windows PC ↔ iPhone, Android, Mac, and other Windows PCs** — packaged as a **single standalone `AeroDrop.exe`** with zero extra files required.
 
 ## Highlights
-- **Single-File Standalone `.exe`:** Double-click `AeroDrop.exe` and go—no Python, no installer clutter, no extra DLLs.
-- **Zero-Install Mobile Companion:** Scan the crisp QR code with your iPhone or Android camera to send photos, videos, documents, and text over local Wi-Fi at full LAN speed, or download files shared from your PC (single file or **Download All `.zip`**).
-- **Windows PC ↔ Windows PC Auto-Discovery:** Nearby AeroDrop PCs automatically appear on the animated radar via UDP broadcast + multicast, with AirDrop-style **Accept / Decline** modals and live transfer progress.
-- **Hardened Local Security (Zero Phone Cert Warnings):**
-  - **256-bit Ephemeral Session Tokens:** The 6-digit one-time PIN is exchanged once for a sliding 4-hour bearer token.
-  - **Brute-Force PIN Lockout:** 5 failed attempts automatically lock out the offending IP (`429 Too Many Requests`).
-  - **Per-Device Instant Revocation:** Kick/revoke any paired phone in one click, or regenerate the PIN to invalidate all active sessions.
-  - **SHA-256 Integrity Verification:** Every file transfer computes and verifies SHA-256 hashes (mismatch rejected automatically on PC-to-PC transfers).
-  - **Built-in One-Click Firewall Setup:** Configure Private-network Windows Firewall rules straight from the app UI.
-- **Modern Adaptive UI:** Dark and Light themes, zero-copy native file picker for multi-GB videos, drag-and-drop directly onto device bubbles, and instant two-way Text/Link drops.
+- **NEW — Direct Mode (Zero Wi-Fi Router / 100% Offline):** Creates a private Wi-Fi Direct SoftAP directly on your Windows laptop with zero router and zero internet. Point your iPhone/Android camera at the Wi-Fi Join QR (1 tap to join) → auto-pair & beam files at full Wi-Fi speed (30–60 MB/s) with zero phone apps!
+- **Single-File Self-Installing Runner (`AeroDrop.exe`):** First run opens one modern setup window, extracts once to `C:\Program Files\AeroDrop`, configures Firewall + Desktop/Start Menu shortcuts + Explorer right-click **"Send with AeroDrop"**, and launches de-elevated. Every run after launches in `<1s` with zero UAC prompts.
+- **Windows System Tray & Single-Instance Mode:** Optionally stays quietly ready in your Windows System Tray when you close the window; relaunching focuses the running app cleanly.
+- **Hardened Security (Zero Phone Cert Warnings):**
+  - **HttpOnly SameSite Cookies + 256-bit Tokens:** Zero session tokens leaked in download URLs or Safari history.
+  - **Brute-Force PIN Lockout & Peer Rate Limiting:** 5-attempt PIN lockout (`429`), AirDrop-style Receiving Modes (`Everyone / Paired Only / Off`), per-device revocation, and IP blocking.
+  - **True End-to-End SHA-256 Verification:** Client-side SHA-256 verified on receipt (works over HTTP without `crypto.subtle`), plus streaming disk-backed `.zip` downloads (zero RAM bloat) and full Unicode/emoji filename support.
 
 ---
 

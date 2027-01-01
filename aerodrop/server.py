@@ -1,13 +1,14 @@
-"""Hardened FastAPI application for AeroDrop: session tokens, PIN lockout, SHA-256 verification, and streaming."""
+"""AeroDrop v2.0 FastAPI Server: Direct Mode SoftAP, Captive Portal, Cookie Auth, Streaming ZIP, and Peer Guard."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import io
 import os
+import re
 import secrets
 import subprocess
+import tempfile
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
@@ -22,27 +23,36 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
 )
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
-    StreamingResponse,
+    JSONResponse,
+    RedirectResponse,
 )
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 from . import __app_name__, __version__
+from .captive import CaptiveDnsServer
 from .config import AppConfig, generate_pin, list_network_interfaces, resource_path
+from .direct import DirectModeManager
 from .discovery import PeerDiscovery
 from .qr import make_qr_svg
 from .security import (
     DeviceSession,
+    PeerGuard,
     PinRateLimiter,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
     SessionManager,
     configure_windows_firewall,
 )
 from .transfers import (
+    InsufficientStorageError,
     MobileClient,
     TransferManager,
     parse_user_agent,
@@ -65,15 +75,38 @@ def _require_localhost(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Desktop API is local-only")
 
 
-def _extract_bearer(request: Request, token_query: Optional[str] = None) -> Optional[str]:
+def _extract_session_token(request: Request, token_query: Optional[str] = None) -> Optional[str]:
+    """Check Authorization Bearer header, HttpOnly session cookie, custom header, or query fallback."""
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
+    cookie_tok = request.cookies.get(SESSION_COOKIE_NAME)
+    if cookie_tok:
+        return cookie_tok.strip()
     return request.headers.get("X-AeroDrop-Token") or token_query
 
 
+def _content_disposition(disposition: str, filename: str) -> str:
+    """RFC 5987 safe Content-Disposition header supporting Unicode/emoji filenames without 500 errors."""
+    ascii_fallback = re.sub(r'[^\x20-\x7e]', "_", filename).replace('"', "'").replace("\\", "_")
+    ascii_fallback = ascii_fallback.strip() or "download"
+    encoded = quote(filename, safe="")
+    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
+def _parse_non_negative_int(raw: Optional[str], field_name: str) -> int:
+    if not raw:
+        return 0
+    try:
+        val = int(raw)
+        if val < 0:
+            raise ValueError("negative")
+        return val
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name} header")
+
+
 def _native_pick_files() -> List[str]:
-    """Open a native Windows file picker for zero-copy multi-file selection."""
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -89,7 +122,6 @@ def _native_pick_files() -> List[str]:
 
 
 def _native_pick_folder(initial_dir: str) -> Optional[str]:
-    """Open a native Windows folder picker for changing save directory."""
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -106,6 +138,29 @@ def _native_pick_folder(initial_dir: str) -> Optional[str]:
         return None
 
 
+def _build_temp_zip(file_paths: List[tuple[Path, str]]) -> Path:
+    fd, tmp_name = tempfile.mkstemp(prefix="aerodrop_bundle_", suffix=".zip")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            used_names: set[str] = set()
+            for fpath, name in file_paths:
+                arcname = name
+                counter = 1
+                while arcname in used_names:
+                    stem = Path(name).stem
+                    suf = Path(name).suffix
+                    arcname = f"{stem}_{counter}{suf}"
+                    counter += 1
+                used_names.add(arcname)
+                zf.write(fpath, arcname=arcname)
+        return tmp_path
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def create_app(
     config: Optional[AppConfig] = None,
     http_port: Optional[int] = None,
@@ -115,7 +170,10 @@ def create_app(
     port = http_port or cfg.port
 
     rate_limiter = PinRateLimiter()
+    peer_guard = PeerGuard()
     sessions = SessionManager()
+    direct_mgr = DirectModeManager()
+    captive_dns = CaptiveDnsServer()
 
     desktop_sockets: Set[WebSocket] = set()
     mobile_sockets: Dict[str, WebSocket] = {}
@@ -159,6 +217,8 @@ def create_app(
         try:
             yield
         finally:
+            await captive_dns.stop()
+            await direct_mgr.stop()
             if enable_discovery:
                 await discovery.stop()
             transfers.cleanup()
@@ -169,9 +229,11 @@ def create_app(
     app.state.discovery = discovery
     app.state.sessions = sessions
     app.state.rate_limiter = rate_limiter
+    app.state.peer_guard = peer_guard
+    app.state.direct_mgr = direct_mgr
+    app.state.captive_dns = captive_dns
     app.state.port = port
 
-    # --- Security Headers Middleware ---
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
         response = await call_next(request)
@@ -187,7 +249,7 @@ def create_app(
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     # ------------------------------------------------------------------
-    # Pages (Desktop & Mobile Companion)
+    # Pages & Captive Portal Probes (iOS / Android / Windows CNA)
     # ------------------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
@@ -205,12 +267,25 @@ def create_app(
     async def mobile_page():
         return FileResponse(STATIC_DIR / "mobile.html")
 
+    @app.get("/hotspot-detect.html")
+    @app.get("/generate_204")
+    @app.get("/connecttest.txt")
+    @app.get("/ncsi.txt")
+    async def captive_portal_probe():
+        """Redirects iOS/Android Captive Network Assistant directly into AeroDrop Mobile Companion."""
+        return RedirectResponse(url="/mobile?direct=1", status_code=302)
+
     # ------------------------------------------------------------------
-    # Desktop State, Settings, Security & QR (Localhost Only)
+    # Desktop State, Direct Mode, Settings & Security (Localhost Only)
     # ------------------------------------------------------------------
 
-    def _build_pairing_info() -> dict:
-        ip = cfg.active_ip()
+    async def _build_pairing_info(force_refresh: bool = False) -> dict:
+        adapters = await asyncio.to_thread(list_network_interfaces, force_refresh)
+        valid_ips = {a["ip"] for a in adapters}
+        if cfg.preferred_ip and cfg.preferred_ip in valid_ips:
+            ip = cfg.preferred_ip
+        else:
+            ip = adapters[0]["ip"] if adapters else "127.0.0.1"
         mobile_url = f"http://{ip}:{port}/mobile?pin={cfg.pin}"
         manual_url = f"http://{ip}:{port}/mobile"
         return {
@@ -220,12 +295,13 @@ def create_app(
             "mobile_url": mobile_url,
             "manual_url": manual_url,
             "qr_svg": make_qr_svg(mobile_url),
-            "adapters": list_network_interfaces(),
+            "adapters": adapters,
         }
 
     @app.get("/api/state")
-    async def get_state(request: Request):
+    async def get_state(request: Request, refresh: bool = Query(default=False)):
         _require_localhost(request)
+        pairing = await _build_pairing_info(force_refresh=refresh)
         return {
             "app": __app_name__,
             "version": __version__,
@@ -235,16 +311,20 @@ def create_app(
                 "save_dir": cfg.save_dir,
                 "auto_accept_phones": cfg.auto_accept_phones,
                 "auto_accept_peers": cfg.auto_accept_peers,
+                "receiving_mode": cfg.receiving_mode,
                 "sound_enabled": cfg.sound_enabled,
+                "tray_enabled": cfg.tray_enabled,
                 "theme": cfg.theme,
                 "preferred_ip": cfg.preferred_ip,
             },
             "security": {
-                "mode": "Hardened Token + SHA-256",
+                "mode": "HttpOnly Cookie + Token + E2E SHA-256",
                 "active_sessions": sessions.active_count(),
                 "pin_lockout_max": rate_limiter.max_failures,
+                "blocked_ips": sorted(peer_guard.blocked_ips),
             },
-            "pairing": _build_pairing_info(),
+            "pairing": pairing,
+            "direct": direct_mgr.state.to_dict(port, cfg.pin),
             "peers": discovery.list_peers(),
             "phones": transfers.list_mobile_clients(),
             "shared_files": transfers.list_shared_files(),
@@ -252,6 +332,26 @@ def create_app(
             "pending_offers": [o.to_dict() for o in transfers.pending_offers.values()],
             "text_drops": transfers.list_text_drops(),
         }
+
+    @app.post("/api/direct/start")
+    async def start_direct_mode(request: Request):
+        """Start offline Wi-Fi Direct Legacy SoftAP (zero router, zero internet required)."""
+        _require_localhost(request)
+        st = await direct_mgr.start()
+        if st.active:
+            st.captive_dns_active = await captive_dns.start(st.ip)
+            await asyncio.to_thread(list_network_interfaces, True)
+        await notify_desktop({"type": "state_refresh"})
+        return {"ok": st.active, "direct": st.to_dict(port, cfg.pin)}
+
+    @app.post("/api/direct/stop")
+    async def stop_direct_mode(request: Request):
+        _require_localhost(request)
+        await captive_dns.stop()
+        st = await direct_mgr.stop()
+        await asyncio.to_thread(list_network_interfaces, True)
+        await notify_desktop({"type": "state_refresh"})
+        return {"ok": True, "direct": st.to_dict(port, cfg.pin)}
 
     @app.post("/api/settings")
     async def update_settings(request: Request):
@@ -267,15 +367,19 @@ def create_app(
             cfg.auto_accept_phones = bool(body["auto_accept_phones"])
         if "auto_accept_peers" in body:
             cfg.auto_accept_peers = bool(body["auto_accept_peers"])
+        if "receiving_mode" in body and body["receiving_mode"] in ("everyone", "paired_only", "off"):
+            cfg.receiving_mode = body["receiving_mode"]
         if "sound_enabled" in body:
             cfg.sound_enabled = bool(body["sound_enabled"])
+        if "tray_enabled" in body:
+            cfg.tray_enabled = bool(body["tray_enabled"])
         if "theme" in body and body["theme"] in ("dark", "light"):
             cfg.theme = body["theme"]
         if "preferred_ip" in body:
             cfg.preferred_ip = str(body["preferred_ip"]).strip()
         cfg.save()
         await notify_desktop({"type": "state_refresh"})
-        return {"ok": True, "pairing": _build_pairing_info()}
+        return {"ok": True, "pairing": await _build_pairing_info()}
 
     @app.post("/api/pin/regenerate")
     async def regenerate_pin(request: Request):
@@ -290,11 +394,10 @@ def create_app(
             mobile_sockets.pop(cid, None)
             await transfers.unregister_mobile(cid)
         await notify_desktop({"type": "state_refresh"})
-        return {"ok": True, "pairing": _build_pairing_info()}
+        return {"ok": True, "pairing": await _build_pairing_info()}
 
     @app.post("/api/phones/{client_id}/revoke")
     async def revoke_phone(client_id: str, request: Request):
-        """Immediately disconnect and revoke session token for a paired phone."""
         _require_localhost(request)
         sessions.revoke_client(client_id)
         ws = mobile_sockets.pop(client_id, None)
@@ -306,6 +409,30 @@ def create_app(
         await transfers.unregister_mobile(client_id)
         await notify_desktop({"type": "state_refresh"})
         return {"ok": True}
+
+    @app.post("/api/peers/block")
+    async def block_peer_ip(request: Request):
+        _require_localhost(request)
+        body = await request.json()
+        ip = str(body.get("ip", "")).strip()
+        if ip:
+            peer_guard.block_ip(ip)
+            # Also decline any active pending offers from that IP
+            for oid, offer in list(transfers.pending_offers.items()):
+                if offer.sender_ip == ip:
+                    await transfers.resolve_offer(oid, False)
+        await notify_desktop({"type": "state_refresh"})
+        return {"ok": True, "blocked_ips": sorted(peer_guard.blocked_ips)}
+
+    @app.post("/api/peers/unblock")
+    async def unblock_peer_ip(request: Request):
+        _require_localhost(request)
+        body = await request.json()
+        ip = str(body.get("ip", "")).strip()
+        if ip:
+            peer_guard.unblock_ip(ip)
+        await notify_desktop({"type": "state_refresh"})
+        return {"ok": True, "blocked_ips": sorted(peer_guard.blocked_ips)}
 
     @app.post("/api/firewall/setup")
     async def setup_firewall(request: Request):
@@ -326,7 +453,6 @@ def create_app(
 
     @app.post("/api/dialog/pick-files")
     async def pick_files_and_share(request: Request):
-        """Zero-copy native file selection for sharing to phones or sending to a PC."""
         _require_localhost(request)
         body = (
             await request.json()
@@ -361,6 +487,20 @@ def create_app(
                 )
                 added.append(sf.to_dict())
         return {"selected": len(added), "mode": "phone", "files": added}
+
+    @app.post("/api/desktop/share-local-paths")
+    async def share_local_paths(request: Request):
+        """Zero-copy local file sharing invoked by Windows Explorer 'Send with AeroDrop' right-click menu."""
+        _require_localhost(request)
+        body = await request.json()
+        paths = body.get("paths") or []
+        added = []
+        for p in paths:
+            fp = Path(str(p))
+            if fp.is_file():
+                sf = await transfers.add_shared_file(fp, original_name=fp.name, is_temp=False)
+                added.append(sf.to_dict())
+        return {"ok": True, "added": len(added), "files": added}
 
     @app.post("/api/open-folder")
     async def open_folder(request: Request):
@@ -506,13 +646,13 @@ def create_app(
         return {"ok": True, "drop": drop.to_dict()}
 
     # ------------------------------------------------------------------
-    # Hardened Mobile Companion API (PIN Exchange -> Ephemeral Session Token)
+    # Hardened Mobile Companion API (PIN -> HttpOnly Cookie + Bearer Token)
     # ------------------------------------------------------------------
 
     def _require_mobile_session(
         request: Request, token_query: Optional[str] = None
     ) -> DeviceSession:
-        token = _extract_bearer(request, token_query)
+        token = _extract_session_token(request, token_query)
         sess = sessions.validate(token)
         if not sess:
             raise HTTPException(
@@ -521,8 +661,11 @@ def create_app(
         return sess
 
     @app.post("/api/mobile/auth")
-    async def mobile_auth(request: Request):
-        """Exchange the 6-digit PIN once for an ephemeral 256-bit bearer session token."""
+    async def mobile_auth(request: Request, response: Response):
+        """Exchange one-time 6-digit PIN for an HttpOnly session cookie + bearer token."""
+        if cfg.receiving_mode == "off":
+            raise HTTPException(status_code=403, detail="Receiving is currently paused on PC.")
+
         ip = _client_ip(request)
         locked_for = rate_limiter.check_locked(ip)
         if locked_for > 0:
@@ -556,6 +699,16 @@ def create_app(
         client_id = uuid.uuid4().hex[:10]
 
         sess = sessions.create(client_id=client_id, name=device_name, kind=kind, ip=ip)
+
+        # Set HttpOnly cookie so downloads and image thumbnails require ZERO token in URLs!
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=sess.token,
+            httponly=True,
+            samesite="strict",
+            max_age=int(SESSION_TTL_SECONDS),
+            path="/",
+        )
         return {
             "ok": True,
             "token": sess.token,
@@ -615,18 +768,19 @@ def create_app(
 
     @app.post("/api/mobile/upload")
     async def mobile_upload(request: Request):
-        """High-speed raw streaming upload authenticated via short-lived session token."""
         sess = _require_mobile_session(request)
+        matched_offer = None
         if not cfg.auto_accept_phones:
             offer_id = request.headers.get("X-Offer-Id", "")
             token = request.headers.get("X-Transfer-Token", "")
-            if not transfers.validate_offer_token(offer_id, token):
+            matched_offer = transfers.validate_offer_token(offer_id, token)
+            if not matched_offer:
                 raise HTTPException(
                     status_code=403, detail="Transfer requires acceptance on PC"
                 )
 
         raw_name = unquote(request.headers.get("X-Filename", "upload.bin"))
-        expected_size = int(request.headers.get("X-File-Size", "0") or 0)
+        expected_size = _parse_non_negative_int(request.headers.get("X-File-Size"), "X-File-Size")
         sender_name = unquote(request.headers.get("X-Client-Name", sess.name))[:48]
         expected_sha256 = request.headers.get("X-Content-SHA256") or None
 
@@ -639,6 +793,10 @@ def create_app(
                 peer_kind=sess.kind,
                 expected_sha256=expected_sha256,
             )
+            if matched_offer:
+                transfers.mark_offer_file_completed(matched_offer)
+        except InsufficientStorageError as exc:
+            raise HTTPException(status_code=507, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
@@ -666,10 +824,7 @@ def create_app(
             raise HTTPException(status_code=403, detail="File not shared with this device")
 
         disposition = "inline" if inline else "attachment"
-        encoded_name = quote(sf.name, safe="")
-        headers = {
-            "Content-Disposition": f"{disposition}; filename=\"{sf.name}\"; filename*=UTF-8''{encoded_name}"
-        }
+        headers = {"Content-Disposition": _content_disposition(disposition, sf.name)}
         if sf.sha256:
             headers["X-Content-SHA256"] = sf.sha256
         return FileResponse(path=str(sf.path), media_type=sf.mime, headers=headers)
@@ -678,30 +833,23 @@ def create_app(
     async def mobile_download_all_zip(
         request: Request, token: Optional[str] = Query(default=None)
     ):
+        """Disk-backed streaming ZIP bundle with automatic cleanup (zero RAM bloat)."""
         sess = _require_mobile_session(request, token)
-        files = [
-            sf
+        file_pairs = [
+            (sf.path, sf.name)
             for sf in transfers.shared_files.values()
             if sf.path.exists()
             and sf.target_client_id in (None, sess.client_id)
         ]
-        if not files:
+        if not file_pairs:
             raise HTTPException(status_code=404, detail="No shared files available")
 
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-            used_names: set[str] = set()
-            for sf in files:
-                arcname = sf.name
-                if arcname in used_names:
-                    arcname = f"{sf.file_id}_{arcname}"
-                used_names.add(arcname)
-                zf.write(sf.path, arcname=arcname)
-        buf.seek(0)
-        return StreamingResponse(
-            buf,
+        tmp_zip = await asyncio.to_thread(_build_temp_zip, file_pairs)
+        return FileResponse(
+            path=str(tmp_zip),
             media_type="application/zip",
             headers={"Content-Disposition": 'attachment; filename="AeroDrop_Files.zip"'},
+            background=BackgroundTask(lambda p: p.unlink(missing_ok=True), tmp_zip),
         )
 
     @app.post("/api/mobile/text")
@@ -722,11 +870,27 @@ def create_app(
         return {"ok": True, "drop": drop.to_dict()}
 
     # ------------------------------------------------------------------
-    # PC-to-PC Peer Protocol (Offer + SHA-256 Verified Stream)
+    # PC-to-PC Peer Protocol (Guarded by Receiving Mode + PeerGuard)
     # ------------------------------------------------------------------
+
+    def _guard_peer_request(request: Request) -> str:
+        ip = _client_ip(request)
+        if cfg.receiving_mode != "everyone":
+            raise HTTPException(
+                status_code=403,
+                detail="This PC is not currently accepting drops from nearby PCs.",
+            )
+        if peer_guard.is_blocked(ip):
+            raise HTTPException(status_code=403, detail="This device is blocked.")
+        if not peer_guard.check_rate_limit(ip):
+            raise HTTPException(
+                status_code=429, detail="Too many incoming requests. Please wait a minute."
+            )
+        return ip
 
     @app.post("/api/peer/offer")
     async def peer_offer(request: Request):
+        ip = _guard_peer_request(request)
         body = await request.json()
         sender_name = str(body.get("sender_name") or "Nearby PC")[:48]
         files = body.get("files") or []
@@ -736,7 +900,7 @@ def create_app(
         offer = await transfers.create_offer(
             sender_name=sender_name,
             sender_kind="pc",
-            sender_ip=_client_ip(request),
+            sender_ip=ip,
             files=files,
             auto_accept=cfg.auto_accept_peers,
         )
@@ -762,7 +926,7 @@ def create_app(
             raise HTTPException(status_code=403, detail="Invalid or expired transfer token")
 
         raw_name = unquote(request.headers.get("X-Filename", f"file_{file_index}"))
-        expected_size = int(request.headers.get("X-File-Size", "0") or 0)
+        expected_size = _parse_non_negative_int(request.headers.get("X-File-Size"), "X-File-Size")
         expected_sha256 = request.headers.get("X-Content-SHA256") or None
 
         try:
@@ -774,6 +938,9 @@ def create_app(
                 peer_kind="pc",
                 expected_sha256=expected_sha256,
             )
+            transfers.mark_offer_file_completed(offer)
+        except InsufficientStorageError as exc:
+            raise HTTPException(status_code=507, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
@@ -781,6 +948,7 @@ def create_app(
 
     @app.post("/api/peer/text")
     async def peer_receive_text(request: Request):
+        _guard_peer_request(request)
         body = await request.json()
         text = str(body.get("text", "")).strip()
         if not text:
@@ -796,7 +964,7 @@ def create_app(
         return {"ok": True, "drop": drop.to_dict()}
 
     # ------------------------------------------------------------------
-    # WebSockets (Desktop Localhost & Token-Authenticated Mobile)
+    # WebSockets (Desktop Localhost & Cookie/Token-Authenticated Mobile)
     # ------------------------------------------------------------------
 
     @app.websocket("/ws/desktop")
@@ -819,7 +987,8 @@ def create_app(
 
     @app.websocket("/ws/mobile")
     async def ws_mobile(ws: WebSocket, token: str = Query(default="")):
-        sess = sessions.validate(token)
+        cookie_tok = ws.cookies.get(SESSION_COOKIE_NAME, "")
+        sess = sessions.validate(cookie_tok or token)
         if not sess:
             await ws.close(code=4001, reason="Invalid or expired session token")
             return

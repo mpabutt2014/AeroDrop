@@ -1,4 +1,4 @@
-"""Zero-config local LAN peer auto-discovery via UDP Broadcast + Multicast."""
+"""Zero-config local LAN peer auto-discovery via non-blocking UDP Broadcast + Multicast."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Dict, List, Optional
 
-from .config import AppConfig, DISCOVERY_PORT, MULTICAST_GROUP
+from .config import AppConfig, DISCOVERY_PORT, MULTICAST_GROUP, list_network_interfaces
 
 PEER_TTL_SECONDS = 7.0
 BEACON_INTERVAL_SECONDS = 2.0
@@ -47,7 +47,7 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
 
 
 class PeerDiscovery:
-    """Broadcasts presence and listens for nearby AeroDrop PCs on the same LAN."""
+    """Broadcasts presence and listens for nearby AeroDrop PCs without blocking the event loop."""
 
     def __init__(
         self,
@@ -64,6 +64,8 @@ class PeerDiscovery:
         self._running = False
 
     def list_peers(self) -> List[dict]:
+        if self.config.receiving_mode == "off":
+            return []
         now = time.time()
         return [
             p.to_dict()
@@ -81,6 +83,8 @@ class PeerDiscovery:
         if self._running:
             return
         self._running = True
+        # Warm adapter cache off the event loop once on startup
+        await asyncio.to_thread(list_network_interfaces, True)
         loop = asyncio.get_running_loop()
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -108,8 +112,10 @@ class PeerDiscovery:
         self._tasks = [
             asyncio.create_task(self._beacon_loop()),
             asyncio.create_task(self._prune_loop()),
+            asyncio.create_task(self._adapter_refresh_loop()),
         ]
-        self._send_packet("hello")
+        if self.config.receiving_mode != "off":
+            self._send_packet("hello")
 
     async def stop(self) -> None:
         if not self._running:
@@ -126,7 +132,7 @@ class PeerDiscovery:
     def _build_payload(self, msg_type: str) -> bytes:
         payload = {
             "app": "aerodrop",
-            "version": 1,
+            "version": 2,
             "type": msg_type,
             "device_id": self.config.device_id,
             "name": self.config.device_name,
@@ -143,7 +149,8 @@ class PeerDiscovery:
             ("255.255.255.255", DISCOVERY_PORT),
             (MULTICAST_GROUP, DISCOVERY_PORT),
         ]
-        active_ip = self.config.active_ip()
+        # Non-blocking cached IP lookup!
+        active_ip = self.config.cached_active_ip()
         parts = active_ip.split(".")
         if len(parts) == 4 and active_ip != "127.0.0.1":
             targets.append((f"{parts[0]}.{parts[1]}.{parts[2]}.255", DISCOVERY_PORT))
@@ -155,6 +162,8 @@ class PeerDiscovery:
                 pass
 
     def _handle_packet(self, data: bytes, addr: tuple[str, int]) -> None:
+        if self.config.receiving_mode == "off":
+            return
         try:
             msg = json.loads(data.decode("utf-8"))
         except Exception:
@@ -205,7 +214,8 @@ class PeerDiscovery:
 
     async def _beacon_loop(self) -> None:
         while self._running:
-            self._send_packet("beacon")
+            if self.config.receiving_mode == "everyone":
+                self._send_packet("beacon")
             await asyncio.sleep(BEACON_INTERVAL_SECONDS)
 
     async def _prune_loop(self) -> None:
@@ -221,3 +231,11 @@ class PeerDiscovery:
                 for pid in stale:
                     del self._peers[pid]
                 await self._on_change()
+
+    async def _adapter_refresh_loop(self) -> None:
+        while self._running:
+            await asyncio.sleep(15.0)
+            try:
+                await asyncio.to_thread(list_network_interfaces, True)
+            except Exception:
+                pass

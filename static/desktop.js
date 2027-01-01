@@ -1,8 +1,9 @@
-/* AeroDrop Modern Desktop Client */
+/* AeroDrop v2.0 Modern Desktop Client (Direct Mode, Heartbeat, Staging Progress, Receiving Privacy) */
 
 const state = {
   device: null,
   pairing: null,
+  direct: null,
   peers: [],
   phones: [],
   shared_files: [],
@@ -10,7 +11,12 @@ const state = {
   pending_offers: [],
   text_drops: [],
   activeOfferId: null,
+  activeOfferIp: null,
+  pairMode: "wifi", // "wifi" | "direct"
   ws: null,
+  heartbeatTimer: null,
+  stagingXhr: null,
+  stagingCancelled: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -30,8 +36,7 @@ function escapeHtml(str) {
 }
 
 function linkify(text) {
-  const safe = escapeHtml(text);
-  return safe.replace(
+  return escapeHtml(text).replace(
     /(https?:\/\/[^\s<]+)/g,
     '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>'
   );
@@ -75,45 +80,57 @@ function applyTheme(theme) {
       : `<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>`;
 }
 
-/* ---------- API & State Sync ---------- */
+/* ---------- API & WebSocket Sync with Heartbeat ---------- */
 
-async function fetchState() {
-  const res = await fetch("/api/state");
+async function fetchState(refresh = false) {
+  const res = await fetch(refresh ? "/api/state?refresh=true" : "/api/state");
   if (!res.ok) return;
   const data = await res.json();
   state.device = data.device;
   state.pairing = data.pairing;
+  state.direct = data.direct;
   state.peers = data.peers || [];
   state.phones = data.phones || [];
   state.shared_files = data.shared_files || [];
   state.transfers = data.transfers || [];
   state.pending_offers = data.pending_offers || [];
   state.text_drops = data.text_drops || [];
+  if (state.direct && state.direct.active) {
+    state.pairMode = "direct";
+  }
   applyTheme(state.device.theme);
   renderAll();
 }
 
 function connectWebSocket() {
+  clearInterval(state.heartbeatTimer);
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws/desktop`);
   state.ws = ws;
 
   ws.onopen = () => {
     $("ws-dot").classList.remove("offline");
-    fetchState();
+    fetchState(true);
+    state.heartbeatTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try { ws.send("ping"); } catch (_) {}
+      }
+    }, 15000);
   };
 
   ws.onclose = () => {
+    clearInterval(state.heartbeatTimer);
     $("ws-dot").classList.add("offline");
     setTimeout(connectWebSocket, 1800);
   };
 
   ws.onmessage = (evt) => {
+    if (evt.data === "pong") return;
     let msg;
     try { msg = JSON.parse(evt.data); } catch (_) { return; }
 
     if (msg.type === "devices_updated" || msg.type === "state_refresh") {
-      fetchState();
+      fetchState(false);
     } else if (msg.type === "shared_files") {
       state.shared_files = msg.files || [];
       renderSharedFiles();
@@ -139,6 +156,13 @@ function connectWebSocket() {
   };
 }
 
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    fetchState(true);
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) connectWebSocket();
+  }
+});
+
 function upsertTransfer(rec) {
   const idx = state.transfers.findIndex((t) => t.id === rec.id);
   const wasActive = idx >= 0 && state.transfers[idx].status === "active";
@@ -152,7 +176,7 @@ function upsertTransfer(rec) {
     }
   }
   if (wasActive && rec.status === "done" && rec.direction === "in") {
-    showToast(`Verified & saved ${rec.filename} from ${rec.peer_name}`);
+    showToast(`${rec.sha256_verified ? "E2E verified" : "Saved"} ${rec.filename} from ${rec.peer_name}`);
   }
 }
 
@@ -160,6 +184,7 @@ function upsertTransfer(rec) {
 
 function renderAll() {
   renderHeaderAndQR();
+  renderDirectMode();
   renderConnectedPhones();
   renderRadar();
   renderSharedFiles();
@@ -168,11 +193,34 @@ function renderAll() {
   renderOfferModal();
 }
 
+function setPairMode(mode) {
+  state.pairMode = mode;
+  $("mode-wifi-btn").classList.toggle("active", mode === "wifi");
+  $("mode-direct-btn").classList.toggle("active", mode === "direct");
+  $("view-wifi-mode").style.display = mode === "wifi" ? "block" : "none";
+  $("view-direct-mode").style.display = mode === "direct" ? "block" : "none";
+}
+
 function renderHeaderAndQR() {
   if (!state.device || !state.pairing) return;
   $("device-name-label").textContent = state.device.name;
   $("radar-self-name").textContent = state.device.name;
-  $("lan-ip-label").textContent = `${state.pairing.ip}:${state.pairing.port}`;
+  $("receiving-mode-select").value = state.device.receiving_mode || "everyone";
+
+  const isOff = state.device.receiving_mode === "off";
+  $("radar-sweep").classList.toggle("paused", isOff);
+  if (state.direct && state.direct.active) {
+    $("lan-ip-label").textContent = `Direct ${state.direct.ip}:${state.pairing.port}`;
+    $("radar-self-status").textContent = `Direct SoftAP · ${state.direct.ssid}`;
+  } else if (isOff) {
+    $("lan-ip-label").textContent = `${state.pairing.ip}:${state.pairing.port}`;
+    $("radar-self-status").textContent = "Receiving Paused";
+  } else {
+    $("lan-ip-label").textContent = `${state.pairing.ip}:${state.pairing.port}`;
+    $("radar-self-status").textContent =
+      state.device.receiving_mode === "paired_only" ? "Paired Phones Only" : "Ready on local Wi-Fi";
+  }
+
   $("qr-container").innerHTML = state.pairing.qr_svg;
   $("pin-display").textContent = state.pairing.pin;
   $("url-display").textContent = state.pairing.manual_url;
@@ -199,6 +247,23 @@ function renderHeaderAndQR() {
       .map((p) => `<option value="${escapeHtml(p.id)}">PC: ${escapeHtml(p.name)}</option>`)
       .join("");
   textSel.value = prevVal;
+
+  setPairMode(state.pairMode);
+}
+
+function renderDirectMode() {
+  const d = state.direct || { active: false };
+  $("direct-idle-card").style.display = d.active ? "none" : "block";
+  $("direct-active-card").style.display = d.active ? "block" : "none";
+  $("direct-error").textContent = d.error || "";
+
+  if (d.active) {
+    $("direct-wifi-qr").innerHTML = d.wifi_qr_svg || "";
+    $("direct-pair-qr").innerHTML = d.pair_qr_svg || "";
+    $("direct-ssid-val").textContent = d.ssid || "";
+    $("direct-pass-val").textContent = d.password || "";
+    $("direct-pin-inline").textContent = state.pairing ? state.pairing.pin : "------";
+  }
 }
 
 function renderConnectedPhones() {
@@ -216,7 +281,7 @@ function renderConnectedPhones() {
       <div class="connected-row">
         <div>
           <strong>${escapeHtml(p.name)}</strong>
-          <small>${escapeHtml(p.ip)} · Token Active</small>
+          <small>${escapeHtml(p.ip)} · Cookie Session Active</small>
         </div>
         <button class="btn btn-danger btn-sm" data-revoke="${escapeHtml(p.id)}">Revoke</button>
       </div>`
@@ -301,7 +366,7 @@ function renderSharedFiles() {
   if (!state.shared_files.length) {
     strip.innerHTML = "";
     clearBtn.style.display = "none";
-    sub.textContent = "Drag files here or click Share Files (zero-copy) to send to your phone";
+    sub.textContent = "Drag files here, click Share Files (zero-copy), or right-click any file in Explorer";
     return;
   }
 
@@ -354,10 +419,12 @@ function renderTransfers() {
           ? "Declined"
           : "Error";
 
-      const shaBadge =
-        t.status === "done" && t.sha256_short
-          ? `<span class="sha-pill" data-copy-sha="${escapeHtml(t.sha256)}" title="Click to copy full SHA-256 hash">✓ SHA-256 ${escapeHtml(t.sha256_short)}…</span>`
-          : "";
+      let shaBadge = "";
+      if (t.status === "done" && t.sha256_short) {
+        shaBadge = t.sha256_verified
+          ? `<span class="sha-pill" data-copy-sha="${escapeHtml(t.sha256)}" title="End-to-end SHA-256 verified! Click to copy full hash">✓ E2E SHA-256 ${escapeHtml(t.sha256_short)}…</span>`
+          : `<span class="sha-pill local-only" data-copy-sha="${escapeHtml(t.sha256)}" title="SHA-256 recorded locally. Click to copy full hash">SHA-256 ${escapeHtml(t.sha256_short)}…</span>`;
+      }
 
       const actions =
         t.status === "done" && t.saved_path
@@ -457,10 +524,12 @@ function renderOfferModal() {
   if (!state.pending_offers.length) {
     modal.style.display = "none";
     state.activeOfferId = null;
+    state.activeOfferIp = null;
     return;
   }
   const offer = state.pending_offers[0];
   state.activeOfferId = offer.id;
+  state.activeOfferIp = offer.sender_ip;
   $("offer-title").textContent = `${offer.sender_name} wants to share`;
   $("offer-subtitle").textContent = `${offer.files.length} file${offer.files.length === 1 ? "" : "s"} · ${formatBytes(offer.total_size)} (${offer.sender_ip})`;
   $("offer-files").innerHTML = offer.files
@@ -508,23 +577,55 @@ async function pickNativeFiles(targetType = "phone", targetId = null, targetName
 }
 
 async function uploadDroppedFiles(files, targetType = "phone", targetId = null, targetName = "") {
-  for (const file of files) {
-    const res = await fetch("/api/desktop/stage-upload", {
-      method: "POST",
-      headers: {
-        "X-Filename": encodeURIComponent(file.name),
-        "X-Target-Type": targetType,
-        "X-Target-Id": targetId || "",
-      },
-      body: file,
+  state.stagingCancelled = false;
+  const bar = $("staging-bar");
+  const fill = $("staging-fill");
+  const label = $("staging-label");
+  bar.style.display = "block";
+
+  let sentCount = 0;
+  for (let idx = 0; idx < files.length; idx++) {
+    if (state.stagingCancelled) break;
+    const file = files[idx];
+    label.textContent = `Preparing ${file.name} (${idx + 1}/${files.length}) — 0%`;
+    fill.style.width = "0%";
+
+    const ok = await new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      state.stagingXhr = xhr;
+      xhr.open("POST", "/api/desktop/stage-upload");
+      xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+      xhr.setRequestHeader("X-Target-Type", targetType);
+      xhr.setRequestHeader("X-Target-Id", targetId || "");
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+          fill.style.width = `${pct}%`;
+          label.textContent = `Preparing ${file.name} (${idx + 1}/${files.length}) — ${pct}%`;
+        }
+      };
+      xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
+      xhr.onerror = () => resolve(false);
+      xhr.onabort = () => resolve(false);
+      xhr.send(file);
     });
-    if (!res.ok) showToast(`Failed to send ${file.name}`);
+    state.stagingXhr = null;
+    if (ok) sentCount++;
   }
-  if (targetType === "pc") {
-    showToast(`Offering ${files.length} file(s) to ${targetName}...`);
-    switchTab("transfers");
-  } else {
-    showToast(`Shared ${files.length} file(s) for phone download!`);
+
+  bar.style.display = "none";
+  if (state.stagingCancelled) {
+    showToast("File staging cancelled");
+    return;
+  }
+  if (sentCount > 0) {
+    if (targetType === "pc") {
+      showToast(`Offering ${sentCount} file(s) to ${targetName}...`);
+      switchTab("transfers");
+    } else {
+      showToast(`Shared ${sentCount} file(s) for phone download!`);
+    }
   }
 }
 
@@ -532,6 +633,53 @@ async function uploadDroppedFiles(files, targetType = "phone", targetId = null, 
 
 document.querySelectorAll(".tab").forEach((tab) => {
   tab.addEventListener("click", () => switchTab(tab.dataset.tab));
+});
+
+$("mode-wifi-btn").addEventListener("click", () => setPairMode("wifi"));
+$("mode-direct-btn").addEventListener("click", () => setPairMode("direct"));
+
+$("btn-start-direct").addEventListener("click", async () => {
+  const btn = $("btn-start-direct");
+  btn.disabled = true;
+  btn.textContent = "Starting Wi-Fi Direct SoftAP...";
+  $("direct-error").textContent = "";
+  try {
+    const res = await fetch("/api/direct/start", { method: "POST" });
+    const data = await res.json();
+    state.direct = data.direct;
+    renderAll();
+    if (data.ok) {
+      showToast(`Direct Mode active: ${data.direct.ssid}`);
+    } else {
+      showToast("Could not start Direct Mode");
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Start Direct Mode";
+  }
+});
+
+$("btn-stop-direct").addEventListener("click", async () => {
+  const res = await fetch("/api/direct/stop", { method: "POST" });
+  const data = await res.json();
+  state.direct = data.direct;
+  renderAll();
+  showToast("Direct Mode stopped");
+});
+
+$("receiving-mode-select").addEventListener("change", async (e) => {
+  await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ receiving_mode: e.target.value }),
+  });
+  fetchState(false);
+  showToast(`Receiving mode: ${e.target.options[e.target.selectedIndex].text}`);
+});
+
+$("btn-cancel-staging").addEventListener("click", () => {
+  state.stagingCancelled = true;
+  if (state.stagingXhr) state.stagingXhr.abort();
 });
 
 $("btn-theme").addEventListener("click", async () => {
@@ -559,7 +707,7 @@ $("btn-regen-pin").addEventListener("click", async () => {
   const res = await fetch("/api/pin/regenerate", { method: "POST" });
   if (res.ok) {
     showToast("New PIN generated — previous sessions revoked");
-    fetchState();
+    fetchState(false);
   }
 });
 
@@ -579,7 +727,7 @@ $("adapter-select").addEventListener("change", async (e) => {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ preferred_ip: e.target.value }),
   });
-  fetchState();
+  fetchState(true);
   showToast(`Switched QR code to ${e.target.value}`);
 });
 
@@ -611,7 +759,16 @@ $("btn-offer-decline").addEventListener("click", async () => {
   await fetch(`/api/offers/${state.activeOfferId}/decline`, { method: "POST" });
 });
 
-// Settings Modal
+$("btn-offer-block").addEventListener("click", async () => {
+  if (!state.activeOfferIp) return;
+  await fetch("/api/peers/block", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ip: state.activeOfferIp }),
+  });
+  showToast(`Blocked ${state.activeOfferIp}`);
+});
+
 $("btn-settings").addEventListener("click", () => {
   if (!state.device) return;
   $("setting-name").value = state.device.name;
@@ -619,6 +776,7 @@ $("btn-settings").addEventListener("click", () => {
   $("setting-auto-phones").checked = state.device.auto_accept_phones;
   $("setting-auto-peers").checked = state.device.auto_accept_peers;
   $("setting-sound").checked = state.device.sound_enabled;
+  $("setting-tray").checked = state.device.tray_enabled;
   $("settings-modal").style.display = "flex";
 });
 
@@ -644,27 +802,19 @@ $("btn-save-settings").addEventListener("click", async () => {
       auto_accept_phones: $("setting-auto-phones").checked,
       auto_accept_peers: $("setting-auto-peers").checked,
       sound_enabled: $("setting-sound").checked,
+      tray_enabled: $("setting-tray").checked,
     }),
   });
   closeSettings();
-  fetchState();
+  fetchState(false);
   showToast("Settings saved");
 });
 
-// Global Drag & Drop
 const dz = $("global-dropzone");
 let dragDepth = 0;
-
-dz.addEventListener("dragenter", (e) => {
-  e.preventDefault();
-  dragDepth++;
-  dz.classList.add("drag-active");
-});
+dz.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; dz.classList.add("drag-active"); });
 dz.addEventListener("dragover", (e) => e.preventDefault());
-dz.addEventListener("dragleave", () => {
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) dz.classList.remove("drag-active");
-});
+dz.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) dz.classList.remove("drag-active"); });
 dz.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;

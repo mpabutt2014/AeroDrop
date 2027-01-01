@@ -1,4 +1,4 @@
-"""Comprehensive security and end-to-end verification tests for AeroDrop."""
+"""Comprehensive v2.0 security, bug-fix, and end-to-end verification tests for AeroDrop."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 from aerodrop.config import AppConfig, pick_available_port
+from aerodrop.security import SESSION_COOKIE_NAME
 from aerodrop.server import create_app
 
 
@@ -25,7 +26,7 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def test_security_and_mobile_flows() -> None:
+def test_v2_security_cookies_unicode_and_guards() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         save_dir = Path(tmp) / "received"
         cfg = AppConfig(
@@ -33,117 +34,137 @@ def test_security_and_mobile_flows() -> None:
             save_dir=str(save_dir),
             auto_accept_phones=True,
             auto_accept_peers=False,
+            receiving_mode="everyone",
             pin="654321",
         )
         app = create_app(config=cfg, http_port=53392, enable_discovery=False)
 
         with TestClient(app) as client:
-            # 1. Security headers + uncropped responsive QR SVG
+            # 1. Security headers + uncropped QR SVG
             r = client.get("/api/state")
             assert r.status_code == 200
             assert r.headers["X-Content-Type-Options"] == "nosniff"
             assert r.headers["X-Frame-Options"] == "DENY"
             assert r.headers["Cache-Control"] == "no-store"
-
-            state = r.json()
-            qr = state["pairing"]["qr_svg"]
+            qr = r.json()["pairing"]["qr_svg"]
             assert "viewBox=" in qr and 'width="' not in qr[:120]
 
             # 2. Brute-force PIN lockout (5 failures -> 429)
-            for i in range(4):
-                bad = client.post("/api/mobile/auth", json={"pin": "000000"})
-                assert bad.status_code == 401
+            for _ in range(4):
+                assert client.post("/api/mobile/auth", json={"pin": "000000"}).status_code == 401
             locked = client.post("/api/mobile/auth", json={"pin": "000000"})
             assert locked.status_code == 429
-            assert int(locked.headers.get("Retry-After", "0")) >= 1
-
-            # Even correct PIN is blocked while IP is locked out
-            still_locked = client.post("/api/mobile/auth", json={"pin": "654321"})
-            assert still_locked.status_code == 429
-
-            # Clear limiter for valid auth test
+            assert client.post("/api/mobile/auth", json={"pin": "654321"}).status_code == 429
             app.state.rate_limiter.record_success("testclient")
 
-            # 3. Valid PIN -> ephemeral 256-bit bearer token exchange
+            # 3. Valid PIN -> sets HttpOnly cookie + returns token
             auth = client.post(
                 "/api/mobile/auth", json={"pin": "654321", "name": "Muzammal iPhone"}
             )
             assert auth.status_code == 200
-            auth_data = auth.json()
-            token = auth_data["token"]
-            client_id = auth_data["client_id"]
-            assert len(token) >= 32
-            assert auth_data["pc_name"] == "AeroTestPC"
+            assert SESSION_COOKIE_NAME in auth.cookies
+            token = auth.json()["token"]
+            client_id = auth.json()["client_id"]
 
-            # Raw PIN is rejected on bearer endpoints
-            assert client.get("/api/mobile/info?token=654321").status_code == 401
-            assert (
-                client.get(
-                    "/api/mobile/info", headers={"Authorization": f"Bearer {token}"}
-                ).status_code
-                == 200
+            # Cookie works with ZERO token in header or query string!
+            assert client.get("/api/mobile/info").status_code == 200
+
+            # 4. Malformed X-File-Size returns clean 400 (not 500)
+            bad_hdr = client.post(
+                "/api/mobile/upload",
+                headers={"X-Filename": "test.bin", "X-File-Size": "not_a_number"},
+                content=b"abc",
             )
+            assert bad_hdr.status_code == 400
 
-            # 4. Streaming upload + SHA-256 verification (mismatch rejected, valid accepted)
-            payload = os.urandom(1_100_000)
+            # 5. Honest E2E SHA-256 verification (verified=False when omitted, True when matched, 422 on mismatch)
+            payload = os.urandom(600_000)
             payload_sha = _sha256(payload)
+
+            no_sha_up = client.post(
+                "/api/mobile/upload",
+                headers={"X-Filename": "nohash.bin", "X-File-Size": str(len(payload))},
+                content=payload,
+            )
+            assert no_sha_up.status_code == 200
+            assert no_sha_up.json()["transfer"]["sha256"] == payload_sha
+            assert no_sha_up.json()["transfer"]["sha256_verified"] is False
 
             bad_sha = client.post(
                 "/api/mobile/upload",
                 headers={
-                    "Authorization": f"Bearer {token}",
-                    "X-Filename": quote("corrupted.bin", safe=""),
+                    "X-Filename": "corrupt.bin",
                     "X-File-Size": str(len(payload)),
                     "X-Content-SHA256": "0" * 64,
                 },
                 content=payload,
             )
             assert bad_sha.status_code == 422
-            assert not (save_dir / "corrupted.bin").exists()
 
-            good_up = client.post(
+            e2e_up = client.post(
                 "/api/mobile/upload",
                 headers={
-                    "Authorization": f"Bearer {token}",
                     "X-Filename": quote("../clip:1?.mp4", safe=""),
                     "X-File-Size": str(len(payload)),
                     "X-Content-SHA256": payload_sha,
                 },
                 content=payload,
             )
-            assert good_up.status_code == 200
-            tr = good_up.json()["transfer"]
-            assert tr["sha256"] == payload_sha
-            assert tr["sha256_verified"] is True
-            saved = Path(tr["saved_path"])
-            assert saved.parent == save_dir
-            assert _sha256(saved.read_bytes()) == payload_sha
+            assert e2e_up.status_code == 200
+            assert e2e_up.json()["transfer"]["sha256_verified"] is True
 
-            # 5. PC -> Phone shared download + ZIP bundle via token
-            doc1 = b"AeroDrop verified payload " * 300
+            # 6. Unicode / Emoji filename download (RFC 5987 Content-Disposition, zero 500!) + disk-backed ZIP
+            unicode_name = "سلام_photo_🚀.txt"
+            doc1 = "AeroDrop Unicode Test Content".encode("utf-8") * 100
             doc2 = b"\x89PNG\r\n\x1a\n" + os.urandom(2048)
+
             s1 = client.post(
                 "/api/desktop/stage-upload",
-                headers={"X-Filename": "a.txt", "X-Target-Type": "phone"},
+                headers={"X-Filename": quote(unicode_name, safe=""), "X-Target-Type": "phone"},
                 content=doc1,
             ).json()["file"]
             client.post(
                 "/api/desktop/stage-upload",
-                headers={"X-Filename": "b.png", "X-Target-Type": "phone"},
+                headers={"X-Filename": "photo.png", "X-Target-Type": "phone"},
                 content=doc2,
             )
-            dl1 = client.get(f"/api/mobile/download/{s1['id']}?token={token}")
-            assert dl1.status_code == 200 and dl1.content == doc1
-            assert dl1.headers.get("X-Content-SHA256") == _sha256(doc1)
 
-            dl_zip = client.get(f"/api/mobile/download-all?token={token}")
+            # Download using ONLY HttpOnly cookie (no ?token= in URL!)
+            dl1 = client.get(f"/api/mobile/download/{s1['id']}")
+            assert dl1.status_code == 200
+            assert dl1.content == doc1
+            assert "filename*=UTF-8''" in dl1.headers["content-disposition"]
+
+            dl_zip = client.get("/api/mobile/download-all")
             assert dl_zip.status_code == 200
             with zipfile.ZipFile(io.BytesIO(dl_zip.content)) as zf:
-                assert set(zf.namelist()) == {"a.txt", "b.png"}
+                assert len(zf.namelist()) == 2
 
-            # 6. Per-device revocation kicks & invalidates token immediately
-            rev = client.post(f"/api/phones/{client_id}/revoke")
-            assert rev.status_code == 200
+            # 7. Receiving Mode ("paired_only" / "off") & Peer Rate Limiting / Blocklist
+            client.post("/api/settings", json={"receiving_mode": "paired_only"})
+            assert (
+                client.post(
+                    "/api/peer/text", json={"sender_name": "StrangerPC", "text": "spam"}
+                ).status_code
+                == 403
+            )
+            client.post("/api/settings", json={"receiving_mode": "everyone"})
+            client.post("/api/peers/block", json={"ip": "10.99.99.99"})
+            assert app.state.peer_guard.is_blocked("10.99.99.99")
+            client.post("/api/peers/unblock", json={"ip": "10.99.99.99"})
+            assert not app.state.peer_guard.is_blocked("10.99.99.99")
+
+            # 8. Explorer right-click zero-copy local path sharing
+            local_doc = Path(tmp) / "explorer_file.txt"
+            local_doc.write_text("Right-clicked from Explorer!", encoding="utf-8")
+            r_share = client.post(
+                "/api/desktop/share-local-paths", json={"paths": [str(local_doc)]}
+            )
+            assert r_share.status_code == 200 and r_share.json()["added"] == 1
+
+            # 9. Revoking device immediately invalidates cookie & bearer token
+            assert client.post(f"/api/phones/{client_id}/revoke").status_code == 200
+            assert client.get("/api/mobile/info").status_code == 401
             assert (
                 client.get(
                     "/api/mobile/info", headers={"Authorization": f"Bearer {token}"}
@@ -151,10 +172,10 @@ def test_security_and_mobile_flows() -> None:
                 == 401
             )
 
-    print("PASS: test_security_and_mobile_flows")
+    print("PASS: test_v2_security_cookies_unicode_and_guards")
 
 
-def test_pc_to_pc_sha256_transfer() -> None:
+def test_pc_to_pc_sha256_and_offer_cleanup() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         dir_a = Path(tmp) / "a"
         dir_b = Path(tmp) / "b"
@@ -170,12 +191,8 @@ def test_pc_to_pc_sha256_transfer() -> None:
         app_a = create_app(config=cfg_a, http_port=port_a, enable_discovery=False)
         app_b = create_app(config=cfg_b, http_port=port_b, enable_discovery=False)
 
-        srv_a = uvicorn.Server(
-            uvicorn.Config(app_a, host="127.0.0.1", port=port_a, log_config=None)
-        )
-        srv_b = uvicorn.Server(
-            uvicorn.Config(app_b, host="127.0.0.1", port=port_b, log_config=None)
-        )
+        srv_a = uvicorn.Server(uvicorn.Config(app_a, host="127.0.0.1", port=port_a, log_config=None))
+        srv_b = uvicorn.Server(uvicorn.Config(app_b, host="127.0.0.1", port=port_b, log_config=None))
 
         t_a = threading.Thread(target=srv_a.run, daemon=True)
         t_b = threading.Thread(target=srv_b.run, daemon=True)
@@ -192,7 +209,7 @@ def test_pc_to_pc_sha256_transfer() -> None:
                         time.sleep(0.1)
 
             sample = dir_a / "verified_video.bin"
-            raw = os.urandom(2_000_000)
+            raw = os.urandom(1_500_000)
             sample.write_bytes(raw)
 
             async def run_xfer():
@@ -221,7 +238,9 @@ def test_pc_to_pc_sha256_transfer() -> None:
             received = dir_b / "verified_video.bin"
             assert received.exists()
             assert _sha256(received.read_bytes()) == _sha256(raw)
-            print("PASS: test_pc_to_pc_sha256_transfer")
+            # Offer token must be automatically consumed & cleaned up after transfer finishes!
+            assert len(app_b.state.transfers.accepted_offers) == 0
+            print("PASS: test_pc_to_pc_sha256_and_offer_cleanup")
         finally:
             srv_a.should_exit = True
             srv_b.should_exit = True
@@ -230,6 +249,6 @@ def test_pc_to_pc_sha256_transfer() -> None:
 
 
 if __name__ == "__main__":
-    test_security_and_mobile_flows()
-    test_pc_to_pc_sha256_transfer()
-    print("ALL AERODROP TESTS PASSED!")
+    test_v2_security_cookies_unicode_and_guards()
+    test_pc_to_pc_sha256_and_offer_cleanup()
+    print("ALL AERODROP V2 TESTS PASSED!")

@@ -1,17 +1,14 @@
-"""AeroDrop Single-Window Standalone Runner & One-Time Installer.
+"""AeroDrop v2.0 Single-Window Standalone Runner & One-Time Installer.
 
 First run:
   - Elevates once via UAC to install into C:\\Program Files\\AeroDrop
     (automatically falls back to %LOCALAPPDATA%\\AeroDrop if UAC is declined).
   - Uncompresses the bundled AeroDropApp runtime once (fast subsequent launches).
   - Checks and auto-installs missing browser/WebView2 runtime if needed.
-  - Configures Private Wi-Fi Windows Firewall rules, Start Menu/Desktop shortcuts,
-    and Windows Installed Apps (Uninstall) registration — all in ONE single window.
+  - Configures Private Wi-Fi + Direct-Mode SoftAP Firewall rules, Desktop/Start Menu
+    shortcuts, Explorer right-click "Send with AeroDrop", and Uninstall registry entry.
   - Launches AeroDrop de-elevated so Explorer drag-and-drop works immediately.
-
-Subsequent runs:
-  - Detects existing matching installation and launches AeroDropApp.exe immediately
-    with zero UAC prompts and zero re-extraction.
+  - Supports headless `--no-window` first-run install for NuGet CLI usage.
 """
 
 from __future__ import annotations
@@ -78,7 +75,6 @@ def is_admin() -> bool:
 
 
 def find_existing_install() -> Optional[Path]:
-    """Return install directory if AeroDropApp.exe is installed and matches current version."""
     for candidate in (PROGRAM_FILES_DIR, LOCAL_APP_DIR):
         app_exe = candidate / APP_EXE_NAME
         ver_file = candidate / VERSION_FILE_NAME
@@ -92,7 +88,6 @@ def find_existing_install() -> Optional[Path]:
 
 
 def detect_browser_or_runtime() -> tuple[bool, str]:
-    """Check whether Edge, Chrome, or WebView2 runtime is present for desktop UI."""
     candidates = [
         ("Microsoft Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
         ("Microsoft Edge", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
@@ -109,24 +104,17 @@ def detect_browser_or_runtime() -> tuple[bool, str]:
 
 
 def install_missing_runtime(progress_cb: Callable[[str], None]) -> tuple[bool, str]:
-    """Download and silently install Microsoft Edge WebView2 / Edge if no Chromium browser exists."""
     ok, label = detect_browser_or_runtime()
     if ok:
         return True, f"{label} ready"
 
-    # Try winget first for Microsoft Edge, otherwise download official WebView2 bootstrapper
     if shutil.which("winget"):
         progress_cb("Installing Microsoft Edge runtime via winget...")
         try:
             res = subprocess.run(
                 [
-                    "winget",
-                    "install",
-                    "--id",
-                    "Microsoft.Edge",
-                    "--silent",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
+                    "winget", "install", "--id", "Microsoft.Edge",
+                    "--silent", "--accept-package-agreements", "--accept-source-agreements",
                 ],
                 capture_output=True,
                 text=True,
@@ -161,13 +149,11 @@ def extract_payload(
     target_dir: Path,
     progress_cb: Callable[[float, str], None],
 ) -> None:
-    """Safely extract bundled AeroDropApp payload into target_dir with progress."""
     if not zip_file.exists():
         raise FileNotFoundError(f"Bundled payload not found: {zip_file}")
 
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    # Stop any running AeroDropApp instance before overwriting binaries
     if os.name == "nt":
         subprocess.run(
             ["taskkill", "/F", "/IM", APP_EXE_NAME],
@@ -181,7 +167,6 @@ def extract_payload(
         resolved_root = target_dir.resolve()
 
         for idx, member in enumerate(members, start=1):
-            # Guard against zip-slip path traversal
             dest = (target_dir / member.filename).resolve()
             if not str(dest).startswith(str(resolved_root)):
                 raise ValueError(f"Unsafe archive entry: {member.filename}")
@@ -196,7 +181,6 @@ def extract_payload(
             if idx == total or idx % 8 == 0:
                 progress_cb(idx / total, f"Extracting files ({idx}/{total})...")
 
-    # Copy runner executable into install dir so shortcuts & uninstall work standalone
     if getattr(sys, "frozen", False):
         current_exe = Path(sys.executable).resolve()
         installed_runner = (target_dir / RUNNER_EXE_NAME).resolve()
@@ -206,7 +190,6 @@ def extract_payload(
             except OSError:
                 pass
 
-    # Copy icon for shortcuts & Add/Remove Programs
     ico_src = icon_path()
     if ico_src.exists():
         try:
@@ -218,12 +201,13 @@ def extract_payload(
 
 
 def configure_firewall_silent() -> tuple[bool, str]:
-    """Configure Windows Defender Firewall Private-network rules when already elevated."""
+    """Configure Private LAN + Direct-Mode SoftAP (192.168.137.0/24) Firewall rules when elevated."""
     if os.name != "nt" or not is_admin():
         return False, "Skipped (non-admin per-user install)"
     cmds = [
-        ["netsh", "advfirewall", "firewall", "delete", "rule", 'name=AeroDrop HTTP (Private)'],
-        ["netsh", "advfirewall", "firewall", "delete", "rule", 'name=AeroDrop Discovery UDP (Private)'],
+        ["netsh", "advfirewall", "firewall", "delete", "rule", "name=AeroDrop HTTP (Private)"],
+        ["netsh", "advfirewall", "firewall", "delete", "rule", "name=AeroDrop Discovery UDP (Private)"],
+        ["netsh", "advfirewall", "firewall", "delete", "rule", "name=AeroDrop Direct Mode (SoftAP)"],
         [
             "netsh", "advfirewall", "firewall", "add", "rule",
             "name=AeroDrop HTTP (Private)", "dir=in", "action=allow",
@@ -234,14 +218,20 @@ def configure_firewall_silent() -> tuple[bool, str]:
             "name=AeroDrop Discovery UDP (Private)", "dir=in", "action=allow",
             "protocol=UDP", "localport=53318", "profile=private", "enable=yes",
         ],
+        [
+            "netsh", "advfirewall", "firewall", "add", "rule",
+            "name=AeroDrop Direct Mode (SoftAP)", "dir=in", "action=allow",
+            "protocol=TCP", "localport=53317-53340,80",
+            "remoteip=192.168.137.0/24", "profile=any", "enable=yes",
+        ],
     ]
     for cmd in cmds:
         subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW)
-    return True, "Private Wi-Fi Firewall configured"
+    return True, "Wi-Fi & Direct Mode Firewall ready"
 
 
 def create_shortcuts_and_registry(target_dir: Path, system_wide: bool) -> None:
-    """Create Desktop & Start Menu shortcuts and register Windows Uninstall entry."""
+    """Create Desktop & Start Menu shortcuts, Explorer 'Send with AeroDrop' menu, and Uninstall entry."""
     if os.name != "nt":
         return
 
@@ -271,7 +261,7 @@ def create_shortcuts_and_registry(target_dir: Path, system_wide: bool) -> None:
         ps_lines.append(f'$s = $ws.CreateShortcut("{lnk}")')
         ps_lines.append(f'$s.TargetPath = "{launch_target}"')
         ps_lines.append(f'$s.WorkingDirectory = "{target_dir}"')
-        ps_lines.append(f'$s.Description = "AeroDrop — Local AirDrop for Windows"')
+        ps_lines.append('$s.Description = "AeroDrop — Local & Direct-Mode AirDrop for Windows"')
         if ico_file.exists():
             ps_lines.append(f'$s.IconLocation = "{ico_file}"')
         ps_lines.append("$s.Save()")
@@ -282,10 +272,10 @@ def create_shortcuts_and_registry(target_dir: Path, system_wide: bool) -> None:
         creationflags=CREATE_NO_WINDOW,
     )
 
-    # Register in Windows Settings -> Installed Apps
     try:
         import winreg
 
+        # 1. Windows Installed Apps (Uninstall) entry
         hive = winreg.HKEY_LOCAL_MACHINE if system_wide else winreg.HKEY_CURRENT_USER
         key_path = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{__app_name__}"
         total_kb = sum(f.stat().st_size for f in target_dir.rglob("*") if f.is_file()) // 1024
@@ -295,24 +285,26 @@ def create_shortcuts_and_registry(target_dir: Path, system_wide: bool) -> None:
             winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, __version__)
             winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "mpabutt2014")
             winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(target_dir))
-            winreg.SetValueEx(
-                key,
-                "UninstallString",
-                0,
-                winreg.REG_SZ,
-                f'"{launch_target}" --uninstall',
-            )
+            winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, f'"{launch_target}" --uninstall')
             if ico_file.exists():
                 winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(ico_file))
             winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, int(total_kb))
             winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
             winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
+
+        # 2. Windows Explorer right-click menu: "Send with AeroDrop"
+        shell_key = r"Software\Classes\*\shell\AeroDrop"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, shell_key) as sk:
+            winreg.SetValueEx(sk, "", 0, winreg.REG_SZ, "Send with AeroDrop")
+            if ico_file.exists():
+                winreg.SetValueEx(sk, "Icon", 0, winreg.REG_SZ, str(ico_file))
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, shell_key + r"\command") as ck:
+            winreg.SetValueEx(ck, "", 0, winreg.REG_SZ, f'"{launch_target}" --send "%1"')
     except Exception:
         pass
 
 
 def perform_uninstall(target_dir: Optional[Path] = None) -> None:
-    """Cleanly remove installed AeroDrop files, shortcuts, firewall rules, and registry keys."""
     dirs_to_clean = [target_dir] if target_dir else [PROGRAM_FILES_DIR, LOCAL_APP_DIR]
     if os.name == "nt":
         subprocess.run(
@@ -321,7 +313,11 @@ def perform_uninstall(target_dir: Optional[Path] = None) -> None:
             creationflags=CREATE_NO_WINDOW,
         )
         if is_admin():
-            for rule in ("AeroDrop HTTP (Private)", "AeroDrop Discovery UDP (Private)"):
+            for rule in (
+                "AeroDrop HTTP (Private)",
+                "AeroDrop Discovery UDP (Private)",
+                "AeroDrop Direct Mode (SoftAP)",
+            ):
                 subprocess.run(
                     ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule}"],
                     capture_output=True,
@@ -345,10 +341,12 @@ def perform_uninstall(target_dir: Optional[Path] = None) -> None:
 
             for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
                 try:
-                    winreg.DeleteKey(
-                        hive,
-                        rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{__app_name__}",
-                    )
+                    winreg.DeleteKey(hive, rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{__app_name__}")
+                except OSError:
+                    pass
+            for sub in (r"Software\Classes\*\shell\AeroDrop\command", r"Software\Classes\*\shell\AeroDrop"):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
                 except OSError:
                     pass
         except Exception:
@@ -360,14 +358,11 @@ def perform_uninstall(target_dir: Optional[Path] = None) -> None:
 
 
 def launch_installed_app(install_dir: Path, passthrough_args: list[str], de_elevate: bool) -> None:
-    """Launch AeroDropApp.exe — de-elevated via explorer.exe after UAC install so drag-and-drop works."""
     app_exe = install_dir / APP_EXE_NAME
     if not app_exe.exists():
         raise FileNotFoundError(f"Installed executable missing: {app_exe}")
 
     if os.name == "nt" and de_elevate and is_admin() and not passthrough_args:
-        # Launching via explorer.exe runs AeroDropApp at normal Medium integrity
-        # so Windows UIPI allows dragging files from Explorer into AeroDrop!
         subprocess.Popen(["explorer.exe", str(app_exe)])
     else:
         subprocess.Popen(
@@ -378,7 +373,6 @@ def launch_installed_app(install_dir: Path, passthrough_args: list[str], de_elev
 
 
 def request_uac_elevation(target_dir: Path) -> bool:
-    """Re-launch this runner elevated once to install into Program Files. Returns True if launched."""
     if os.name != "nt":
         return False
     if getattr(sys, "frozen", False):
@@ -397,7 +391,6 @@ def run_single_window_installer(
     passthrough_args: list[str],
     auto_launch: bool = True,
 ) -> int:
-    """Display one sleek dark setup window that extracts, checks runtimes, configures firewall, and launches."""
     import tkinter as tk
     from tkinter import ttk
 
@@ -406,7 +399,7 @@ def run_single_window_installer(
     root.configure(bg="#091122")
     root.resizable(False, False)
 
-    win_w, win_h = 560, 360
+    win_w, win_h = 560, 365
     sx = max(0, (root.winfo_screenwidth() - win_w) // 2)
     sy = max(0, (root.winfo_screenheight() - win_h) // 2)
     root.geometry(f"{win_w}x{win_h}+{sx}+{sy}")
@@ -445,20 +438,19 @@ def run_single_window_installer(
         anchor="w",
     ).pack(fill="x")
 
-    sub_lbl = tk.Label(
+    tk.Label(
         frame,
         text=f"Installing once to {target_dir}",
         font=("Segoe UI", 10),
         fg="#94a3b8",
         bg="#091122",
         anchor="w",
-    )
-    sub_lbl.pack(fill="x", pady=(3, 18))
+    ).pack(fill="x", pady=(3, 18))
 
     step_texts = [
         "Extract application bundle to install folder",
         "Verify browser & WebView2 runtime extensions",
-        "Configure Windows Firewall & desktop shortcuts",
+        "Configure Firewall, shortcuts & right-click menu",
         "Launch AeroDrop",
     ]
     step_labels = []
@@ -520,7 +512,6 @@ def run_single_window_installer(
 
     def worker() -> None:
         try:
-            # Step 1: Extract payload
             mark_step(0, "active")
             extract_payload(
                 payload_zip_path(),
@@ -529,28 +520,25 @@ def run_single_window_installer(
             )
             mark_step(0, "done", str(target_dir))
 
-            # Step 2: Check / install missing browser runtime
             mark_step(1, "active")
             set_status("Checking browser & WebView2 extensions...", 66.0)
             rt_ok, rt_msg = install_missing_runtime(lambda m: set_status(m, 72.0))
             mark_step(1, "done" if rt_ok else "warn", rt_msg)
 
-            # Step 3: Firewall + Shortcuts + Uninstall Registry
             mark_step(2, "active")
-            set_status("Configuring Firewall & creating shortcuts...", 84.0)
+            set_status("Configuring Firewall & Windows Explorer menu...", 84.0)
             fw_ok, fw_msg = configure_firewall_silent()
             system_wide = target_dir == PROGRAM_FILES_DIR and is_admin()
             create_shortcuts_and_registry(target_dir, system_wide=system_wide)
-            mark_step(2, "done", fw_msg if fw_ok else "Shortcuts created")
+            mark_step(2, "done", fw_msg if fw_ok else "Shortcuts & Explorer menu ready")
 
-            # Step 4: Launch AeroDrop de-elevated
             mark_step(3, "active")
             set_status("Starting AeroDrop...", 96.0)
             if auto_launch:
                 launch_installed_app(target_dir, passthrough_args, de_elevate=True)
             mark_step(3, "done", "Running!")
             set_status("Installation complete!", 100.0)
-            time.sleep(0.75)
+            time.sleep(0.7)
             ui(root.destroy)
 
         except Exception as exc:
@@ -577,7 +565,7 @@ def main() -> None:
         "--silent-install",
         type=str,
         default=None,
-        help="Non-interactive extraction to a folder (for automated testing)",
+        help="Non-interactive extraction to a folder (for CI / automated testing)",
     )
     args, passthrough = parser.parse_known_args()
 
@@ -608,16 +596,20 @@ def main() -> None:
             launch_installed_app(existing, passthrough, de_elevate=False)
             return
 
-    # First-Run / Upgrade Path: Prefer C:\Program Files\AeroDrop via one-time UAC
+    # Headless CLI first-run (e.g., `aerodrop --no-window`): install cleanly without GUI
+    if "--no-window" in passthrough:
+        dest = PROGRAM_FILES_DIR if is_admin() else LOCAL_APP_DIR
+        extract_payload(payload_zip_path(), dest, lambda *_: None)
+        launch_installed_app(dest, passthrough, de_elevate=False)
+        return
+
     if args.install_to:
         target = Path(args.install_to)
     else:
         target = PROGRAM_FILES_DIR
         if os.name == "nt" and not is_admin():
             if request_uac_elevation(PROGRAM_FILES_DIR):
-                # Elevated single-window setup is now taking over
                 return
-            # User declined UAC -> graceful fallback to %LOCALAPPDATA%\AeroDrop
             target = LOCAL_APP_DIR
 
     code = run_single_window_installer(target, passthrough, auto_launch=True)
