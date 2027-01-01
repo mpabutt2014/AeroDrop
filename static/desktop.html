@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AeroDrop — Secure Local Sharing for Windows</title>
+  <link rel="stylesheet" href="/static/desktop.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"/>
+            <path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49"/>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-row">
+            <span class="brand-title">AeroDrop</span>
+            <span class="shield-pill" title="Session tokens, PIN lockout, and SHA-256 verification active">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>Secured</span>
+            </span>
+          </div>
+          <div class="brand-sub">
+            <span class="status-dot" id="ws-dot"></span>
+            <span id="device-name-label">Connecting...</span>
+            <span class="sep">·</span>
+            <span id="lan-ip-label">---</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-ghost btn-icon-only" id="btn-theme" title="Switch Light / Dark theme">
+          <svg id="theme-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button class="btn btn-ghost" id="btn-open-folder" title="Open received files folder">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>Downloads</span>
+        </button>
+        <button class="btn btn-ghost" id="btn-settings" title="Settings & Firewall">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Settings</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="main-grid">
+      <!-- Left: Radar + Drop Zone -->
+      <section class="radar-panel" id="global-dropzone">
+        <div class="drop-overlay" id="drop-overlay">
+          <div class="drop-overlay-box">
+            <svg viewBox="0 0 24 24" width="46" height="46" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <div class="drop-overlay-title">Drop files to beam</div>
+            <div class="drop-overlay-sub">Drop on a device bubble or anywhere to share with paired phones</div>
+          </div>
+        </div>
+
+        <div class="radar-stage">
+          <div class="radar-ring ring-3"></div>
+          <div class="radar-ring ring-2"></div>
+          <div class="radar-ring ring-1"></div>
+          <div class="radar-sweep"></div>
+
+          <!-- Center self node -->
+          <div class="self-node">
+            <div class="self-avatar">
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="2" y="3" width="20" height="14" rx="2" ry="2"/>
+                <line x1="8" y1="21" x2="16" y2="21"/>
+                <line x1="12" y1="17" x2="12" y2="21"/>
+              </svg>
+            </div>
+            <div class="self-label" id="radar-self-name">This PC</div>
+            <div class="self-sub">Ready on local Wi-Fi</div>
+          </div>
+
+          <!-- Dynamic peer PC & connected phone bubbles -->
+          <div class="device-orbit" id="device-orbit"></div>
+        </div>
+
+        <div class="radar-empty-hint" id="radar-empty-hint">
+          Listening for nearby AeroDrop PCs · Scan the QR code to connect your iPhone or Android
+        </div>
+
+        <!-- Bottom Quick Share Dock -->
+        <div class="share-dock">
+          <div class="share-dock-header">
+            <div>
+              <div class="dock-title">Ready for Phone Download</div>
+              <div class="dock-sub" id="shared-count-sub">Drag files here or pick files (zero-copy) to share instantly</div>
+            </div>
+            <div class="dock-actions">
+              <button class="btn btn-primary" id="btn-pick-files">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span>Share Files</span>
+              </button>
+              <button class="btn btn-ghost btn-sm" id="btn-clear-shared" style="display:none;">Clear All</button>
+            </div>
+          </div>
+          <div class="shared-strip" id="shared-strip"></div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar -->
+      <aside class="sidebar">
+        <div class="tabs">
+          <button class="tab active" data-tab="pair">Pair Phone</button>
+          <button class="tab" data-tab="transfers">
+            Transfers <span class="badge" id="transfers-badge" style="display:none;">0</span>
+          </button>
+          <button class="tab" data-tab="text">
+            Text <span class="badge" id="text-badge" style="display:none;">0</span>
+          </button>
+        </div>
+
+        <!-- Tab 1: Pair Phone -->
+        <div class="tab-pane active" id="pane-pair">
+          <div class="qr-card">
+            <div class="qr-wrapper" id="qr-container"></div>
+            <div class="qr-caption">Scan with iPhone or Android Camera — no phone app needed</div>
+          </div>
+
+          <div class="pair-details">
+            <div class="detail-row">
+              <span class="detail-label">One-Time PIN</span>
+              <div class="pin-group">
+                <code class="pin-code" id="pin-display">------</code>
+                <button class="icon-btn" id="btn-regen-pin" title="Regenerate PIN & revoke all active phone sessions">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="detail-row">
+              <span class="detail-label">Local URL</span>
+              <div class="url-group">
+                <code class="url-code" id="url-display">http://...</code>
+                <button class="icon-btn" id="btn-copy-url" title="Copy direct pairing link">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="detail-row" id="adapter-row" style="display:none;">
+              <span class="detail-label">Wi-Fi Adapter</span>
+              <select id="adapter-select" class="select-input"></select>
+            </div>
+          </div>
+
+          <!-- Connected Paired Phones List (with Kick/Revoke) -->
+          <div class="connected-section" id="connected-phones-section" style="display:none;">
+            <div class="section-mini-title">Paired Devices</div>
+            <div id="connected-phones-list" class="connected-list"></div>
+          </div>
+
+          <div class="tip-box">
+            <div class="tip-row">
+              <div>
+                <strong>Same Wi-Fi required</strong>
+                <span>If your phone can't load the link, allow AeroDrop through Windows Firewall.</span>
+              </div>
+              <button class="btn btn-ghost btn-sm" id="btn-firewall-quick">Allow Firewall</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Transfers -->
+        <div class="tab-pane" id="pane-transfers">
+          <div class="list-container" id="transfers-list">
+            <div class="empty-state">No file transfers yet. Drop a file or send from your phone!</div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Text / Clipboard Drop -->
+        <div class="tab-pane" id="pane-text">
+          <div class="text-composer">
+            <textarea id="text-input" rows="3" placeholder="Paste a link, note, or snippet to beam..."></textarea>
+            <div class="composer-bar">
+              <select id="text-target-select" class="select-input select-sm">
+                <option value="">All Paired Phones</option>
+              </select>
+              <button class="btn btn-primary btn-sm" id="btn-send-text">Send</button>
+            </div>
+          </div>
+          <div class="list-container" id="text-list">
+            <div class="empty-state">Beam links or text snippets instantly between PC and phone.</div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Incoming Transfer Offer Modal -->
+  <div class="modal-backdrop" id="offer-modal" style="display:none;">
+    <div class="modal offer-modal">
+      <div class="offer-icon">
+        <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      </div>
+      <h2 id="offer-title">Incoming AeroDrop</h2>
+      <p class="offer-subtitle" id="offer-subtitle">Someone wants to share files</p>
+      <div class="offer-files" id="offer-files"></div>
+      <div class="modal-actions">
+        <button class="btn btn-danger" id="btn-offer-decline">Decline</button>
+        <button class="btn btn-success" id="btn-offer-accept">Accept</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop" id="settings-modal" style="display:none;">
+    <div class="modal settings-modal">
+      <div class="modal-header">
+        <h2>AeroDrop Settings</h2>
+        <button class="icon-btn" id="btn-close-settings">&times;</button>
+      </div>
+      <div class="form-group">
+        <label for="setting-name">Device Name (visible on Wi-Fi)</label>
+        <input type="text" id="setting-name" class="text-input" maxlength="48" />
+      </div>
+      <div class="form-group">
+        <label>Save Received Files To</label>
+        <div class="folder-picker-row">
+          <input type="text" id="setting-save-dir" class="text-input" readonly />
+          <button class="btn btn-ghost" id="btn-browse-folder">Browse…</button>
+        </div>
+      </div>
+      <label class="toggle-row">
+        <input type="checkbox" id="setting-auto-phones" />
+        <span>Auto-accept files from paired phones</span>
+      </label>
+      <label class="toggle-row">
+        <input type="checkbox" id="setting-auto-peers" />
+        <span>Auto-accept files from nearby AeroDrop PCs</span>
+      </label>
+      <label class="toggle-row">
+        <input type="checkbox" id="setting-sound" />
+        <span>Play notification chime on incoming drops</span>
+      </label>
+      <div class="security-summary">
+        <strong>Security Active:</strong> 256-bit ephemeral session tokens · 5-attempt PIN lockout · SHA-256 integrity checks
+      </div>
+      <div class="modal-actions-split">
+        <button class="btn btn-ghost btn-sm" id="btn-firewall-settings">Configure Firewall</button>
+        <div class="modal-actions-right">
+          <button class="btn btn-ghost" id="btn-cancel-settings">Cancel</button>
+          <button class="btn btn-primary" id="btn-save-settings">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+  <script src="/static/desktop.js"></script>
+</body>
+</html>

@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#070b15" />
+  <title>AeroDrop — Mobile Companion</title>
+  <link rel="stylesheet" href="/static/mobile.css" />
+</head>
+<body>
+  <!-- PIN Lock / Session Exchange View -->
+  <div class="pin-screen" id="pin-screen">
+    <div class="pin-card">
+      <div class="logo-circle">
+        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.1">
+          <path d="M12 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"/>
+          <path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49"/>
+          <path d="M19.07 4.93a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/>
+        </svg>
+      </div>
+      <h1>Pair with AeroDrop</h1>
+      <p>Enter the 6-digit one-time PIN shown on your Windows PC, or scan the QR code.</p>
+      <input
+        type="text"
+        inputmode="numeric"
+        pattern="[0-9]*"
+        maxlength="6"
+        id="pin-input"
+        class="pin-input"
+        placeholder="000000"
+        autocomplete="one-time-code"
+      />
+      <div class="pin-error" id="pin-error"></div>
+      <button class="btn-main" id="btn-pair">Connect Securely</button>
+      <div class="sec-foot">Protected with ephemeral session tokens &amp; PIN lockout</div>
+    </div>
+  </div>
+
+  <!-- Main Paired App View -->
+  <div class="mobile-app" id="mobile-app" style="display:none;">
+    <header class="m-header">
+      <div class="m-brand">
+        <span class="dot" id="m-status-dot"></span>
+        <div>
+          <div class="m-title" id="pc-name-title">Windows PC</div>
+          <div class="m-sub" id="m-status-text">Verified session · Local Wi-Fi</div>
+        </div>
+      </div>
+      <button class="name-pill" id="btn-edit-name" title="Change your phone name">
+        <span id="my-device-name">Phone</span> ✎
+      </button>
+    </header>
+
+    <main class="m-content">
+      <section class="card upload-card">
+        <input type="file" id="mobile-file-input" multiple style="display:none;" />
+        <button class="upload-trigger" id="btn-choose-files">
+          <div class="upload-icon">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <div class="upload-title">Send Photos, Videos &amp; Files</div>
+          <div class="upload-sub">Streams directly over Wi-Fi with SHA-256 verification</div>
+        </button>
+        <div class="upload-queue" id="upload-queue"></div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>From Windows PC</h2>
+          <a class="btn-pill" id="btn-download-all" style="display:none;" href="#">Download All (.zip)</a>
+        </div>
+        <div class="shared-list" id="pc-shared-list">
+          <div class="empty">Files you drop on your Windows PC will appear here instantly.</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Quick Text &amp; Links</h2>
+        </div>
+        <div class="text-row">
+          <input type="text" id="m-text-input" class="m-text-input" placeholder="Send a link or note to PC..." />
+          <button class="btn-send" id="btn-m-send-text">Send</button>
+        </div>
+        <div class="m-text-list" id="m-text-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="m-toast" id="m-toast"></div>
+  <script src="/static/mobile.js"></script>
+</body>
+</html>
