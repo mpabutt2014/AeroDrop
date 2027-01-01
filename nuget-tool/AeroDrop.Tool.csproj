@@ -9,7 +9,7 @@
     <PackageId>AeroDrop</PackageId>
     <Version>1.0.0</Version>
     <Authors>mpabutt2014</Authors>
-    <Description>Modern, hardened AirDrop-style local Wi-Fi file and text sharing for Windows PC, iPhone, Android, and Mac. Launches the bundled standalone AeroDrop.exe directly via `aerodrop`.</Description>
+    <Description>Modern, hardened AirDrop-style local Wi-Fi file and text sharing for Windows PC, iPhone, Android, and Mac. Launches the bundled standalone AeroDrop.exe self-installing runner via `aerodrop`.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/mpabutt2014/AeroDrop</PackageProjectUrl>
     <RepositoryUrl>https://github.com/mpabutt2014/AeroDrop.git</RepositoryUrl>
@@ -21,6 +21,6 @@
   <ItemGroup>
     <None Include="..\README.md" Pack="true" PackagePath="\" />
     <None Include="..\assets\aerodrop.png" Pack="true" PackagePath="\icon.png" />
-    <None Include="..\dist\AeroDrop.exe" CopyToOutputDirectory="PreserveNewest" Pack="true" PackagePath="tools\net8.0\any\AeroDrop.exe" />
+    <None Include="..\dist\AeroDrop.exe" CopyToOutputDirectory="PreserveNewest" Link="AeroDrop.exe" />
   </ItemGroup>
 </Project>

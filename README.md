@@ -18,10 +18,12 @@ A fast, zero-cloud, local Wi-Fi file and clipboard sharing desktop app for **Win
 
 ## Install & Run
 
-### Option 1: Direct Standalone `.exe` (No Extra Files)
+### Option 1: Direct Standalone Runner `AeroDrop.exe` (Zero Extra Files)
 1. Download **`AeroDrop.exe`** from [GitHub Releases](https://github.com/mpabutt2014/AeroDrop/releases).
-2. Double-click **`AeroDrop.exe`**.
-3. If your phone can't reach the QR link on the same Wi-Fi, click **Allow Firewall** once inside AeroDrop.
+2. Double-click **`AeroDrop.exe`**:
+   - **First run:** Opens a single modern setup window, extracts AeroDrop once into `C:\Program Files\AeroDrop` (or `%LOCALAPPDATA%\AeroDrop` if UAC is declined), checks/installs browser runtime extensions if missing, configures Private Wi-Fi Windows Firewall rules + Desktop/Start Menu shortcuts, and launches AeroDrop automatically.
+   - **Every run after that:** Launches instantly with zero UAC prompts and zero re-extraction.
+   - Uninstall anytime via **Windows Settings → Installed Apps → AeroDrop** (or `AeroDrop.exe --uninstall`).
 
 ### Option 2: Install via NuGet / .NET Global Tool
 Once published to NuGet.org (or GitHub Packages):

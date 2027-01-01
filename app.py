@@ -59,6 +59,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=f"{__app_name__} v{__version__} — Secure Local AirDrop for Windows"
     )
+    parser.add_argument("--version", action="store_true", help="Print version and exit")
     parser.add_argument("--port", type=int, default=None, help="Preferred HTTP port")
     parser.add_argument(
         "--no-window",
@@ -66,6 +67,9 @@ def main() -> None:
         help="Run server headless without opening the desktop window",
     )
     args = parser.parse_args()
+    if args.version:
+        print(f"{__app_name__} {__version__}")
+        return
 
     cfg = AppConfig.load()
     port = pick_available_port(args.port or cfg.port)
