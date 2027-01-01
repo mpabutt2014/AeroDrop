@@ -1,10 +1,14 @@
-# AeroDrop v2.0 — Modern, Hardened Local & Offline Direct AirDrop for Windows
+# AeroDrop v3.0 — Modern, Hardened Local & Offline Direct AirDrop for Windows
 
-A fast, zero-cloud, local Wi-Fi **and 100% Offline Direct Mode** file & clipboard sharing desktop app for **Windows PC ↔ iPhone, Android, Mac, and other Windows PCs** — packaged as a **single standalone `AeroDrop.exe`** with zero extra files required.
+A fast, zero-cloud, local Wi-Fi **and 100% Offline Direct Mode** file, folder, screenshot & clipboard sharing desktop app for **Windows PC ↔ iPhone, Android, Mac, and other Windows PCs** — packaged as a **single standalone `AeroDrop.exe`** with zero extra files required.
 
 ## Highlights
-- **NEW — Direct Mode (Zero Wi-Fi Router / 100% Offline):** Creates a private Wi-Fi Direct SoftAP directly on your Windows laptop with zero router and zero internet. Point your iPhone/Android camera at the Wi-Fi Join QR (1 tap to join) → auto-pair & beam files at full Wi-Fi speed (30–60 MB/s) with zero phone apps!
-- **Single-File Self-Installing Runner (`AeroDrop.exe`):** First run opens one modern setup window, extracts once to `C:\Program Files\AeroDrop`, configures Firewall + Desktop/Start Menu shortcuts + Explorer right-click **"Send with AeroDrop"**, and launches de-elevated. Every run after launches in `<1s` with zero UAC prompts.
+- **NEW in v3.0 — Resumable Multi-GB Chunked Transfers & 3× Parallel Photo Uploads:** Large videos (`> 6 MB`) upload in resumable 2 MB chunks with automatic `HEAD` offset recovery if Wi-Fi drops, while multi-photo camera rolls stream across 3 parallel workers!
+- **NEW in v3.0 — Recursive Folder Transfers:** Drag & drop entire folders, click **Share Folder**, or right-click any folder in Windows Explorer → **"Send Folder with AeroDrop"** (preserves nested directories PC ↔ PC or packs a streaming `.zip` for phones).
+- **NEW in v3.0 — Universal Clipboard & Screenshot Beam:** Copy text or snap a screenshot (`Win+Shift+S`) and beam it to your paired phone in 1 click (or enable auto-sync for copied text).
+- **NEW in v3.0 — Trusted Devices & 1-Click Verified Auto-Updater:** Remember phones for 30 days (no QR rescan after restart), click **Accept & Trust** for known PCs, preview received photos with inline thumbnails, and update AeroDrop via GitHub Releases with SHA-256 verification.
+- **Direct Mode (Zero Wi-Fi Router / 100% Offline):** Creates a private Wi-Fi Direct SoftAP directly on your Windows laptop with zero router and zero internet. Point your iPhone/Android camera at the Wi-Fi Join QR (1 tap to join) → auto-pair & beam files at full Wi-Fi speed (30–60 MB/s) with zero phone apps!
+- **Single-File Self-Installing Runner (`AeroDrop.exe`):** First run opens one modern setup window, extracts once to `C:\Program Files\AeroDrop`, configures Firewall + Desktop/Start Menu shortcuts + Explorer file & folder right-click menus, and launches de-elevated. Every run after launches in `<1s` with zero UAC prompts.
 - **Windows System Tray & Single-Instance Mode:** Optionally stays quietly ready in your Windows System Tray when you close the window; relaunching focuses the running app cleanly.
 - **Hardened Security (Zero Phone Cert Warnings):**
   - **HttpOnly SameSite Cookies + 256-bit Tokens:** Zero session tokens leaked in download URLs or Safari history.

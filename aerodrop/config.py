@@ -225,6 +225,7 @@ class AppConfig:
     receiving_mode: str = "everyone"  # "everyone" | "paired_only" | "off"
     sound_enabled: bool = True
     tray_enabled: bool = True
+    clipboard_sync_enabled: bool = False
     theme: str = "dark"  # "dark" | "light"
     preferred_ip: str = ""
     port: int = DEFAULT_PORT
@@ -274,6 +275,7 @@ class AppConfig:
                     receiving_mode=rec_mode,
                     sound_enabled=bool(raw.get("sound_enabled", True)),
                     tray_enabled=bool(raw.get("tray_enabled", True)),
+                    clipboard_sync_enabled=bool(raw.get("clipboard_sync_enabled", False)),
                     theme=raw.get("theme") if raw.get("theme") in ("dark", "light") else "dark",
                     preferred_ip=raw.get("preferred_ip", ""),
                     port=int(raw.get("port", DEFAULT_PORT)),

@@ -292,14 +292,17 @@ def create_shortcuts_and_registry(target_dir: Path, system_wide: bool) -> None:
             winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
             winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
 
-        # 2. Windows Explorer right-click menu: "Send with AeroDrop"
-        shell_key = r"Software\Classes\*\shell\AeroDrop"
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, shell_key) as sk:
-            winreg.SetValueEx(sk, "", 0, winreg.REG_SZ, "Send with AeroDrop")
-            if ico_file.exists():
-                winreg.SetValueEx(sk, "Icon", 0, winreg.REG_SZ, str(ico_file))
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, shell_key + r"\command") as ck:
-            winreg.SetValueEx(ck, "", 0, winreg.REG_SZ, f'"{launch_target}" --send "%1"')
+        # 2. Windows Explorer right-click menu for Files AND Folders
+        for shell_key, label in (
+            (r"Software\Classes\*\shell\AeroDrop", "Send with AeroDrop"),
+            (r"Software\Classes\Directory\shell\AeroDrop", "Send Folder with AeroDrop"),
+        ):
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, shell_key) as sk:
+                winreg.SetValueEx(sk, "", 0, winreg.REG_SZ, label)
+                if ico_file.exists():
+                    winreg.SetValueEx(sk, "Icon", 0, winreg.REG_SZ, str(ico_file))
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, shell_key + r"\command") as ck:
+                winreg.SetValueEx(ck, "", 0, winreg.REG_SZ, f'"{launch_target}" --send "%1"')
     except Exception:
         pass
 
@@ -344,7 +347,12 @@ def perform_uninstall(target_dir: Optional[Path] = None) -> None:
                     winreg.DeleteKey(hive, rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{__app_name__}")
                 except OSError:
                     pass
-            for sub in (r"Software\Classes\*\shell\AeroDrop\command", r"Software\Classes\*\shell\AeroDrop"):
+            for sub in (
+                r"Software\Classes\*\shell\AeroDrop\command",
+                r"Software\Classes\*\shell\AeroDrop",
+                r"Software\Classes\Directory\shell\AeroDrop\command",
+                r"Software\Classes\Directory\shell\AeroDrop",
+            ):
                 try:
                     winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
                 except OSError:

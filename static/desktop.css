@@ -83,6 +83,36 @@ html, body {
   padding: 2px 8px; border-radius: 999px;
 }
 
+.update-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 10.5px; font-weight: 700; color: #ffffff;
+  background: linear-gradient(135deg, #0ea5e9, #6366f1);
+  border: none; padding: 3px 9px; border-radius: 999px; cursor: pointer;
+}
+
+/* Clipboard / Screenshot Beam Banner */
+.clipboard-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  background: var(--bg-card); border: 1px solid var(--border-strong);
+  border-radius: 14px; padding: 9px 12px; margin-bottom: 10px;
+  backdrop-filter: blur(14px);
+}
+.clip-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.clip-thumb { width: 42px; height: 42px; border-radius: 8px; object-fit: cover; border: 1px solid var(--border); flex-shrink: 0; }
+.clip-meta { min-width: 0; }
+.clip-meta strong { font-size: 12px; display: block; color: var(--accent); }
+.clip-meta span { font-size: 11.5px; color: var(--text-muted); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 310px; }
+.clip-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+/* Transfer Inline Thumbnail */
+.transfer-row-flex { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.transfer-thumb { width: 44px; height: 44px; border-radius: 9px; object-fit: cover; border: 1px solid var(--border); flex-shrink: 0; }
+
+/* Trusted Devices in Settings */
+.trusted-box { margin-top: 10px; }
+.trusted-list { max-height: 115px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+.trusted-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 9px; border-radius: 9px; background: var(--bg-input); border: 1px solid var(--border); font-size: 12px; }
+
 .brand-sub { font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 6px; margin-top: 2px; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); box-shadow: 0 0 8px var(--success); display: inline-block; }
 .status-dot.offline { background: var(--danger); box-shadow: 0 0 8px var(--danger); }

@@ -1,4 +1,4 @@
-/* AeroDrop v2.0 Mobile Companion (HttpOnly Cookies, E2E SHA-256, Heartbeat & iOS Recovery) */
+/* AeroDrop v3.0 Mobile Companion (Trusted 30-day Reconnect, Resumable Chunked Multi-GB Uploads, 3x Parallel Pool & E2E SHA-256) */
 
 const mState = {
   token: "",
@@ -13,6 +13,8 @@ const mState = {
   heartbeatTimer: null,
 };
 
+const RESUMABLE_THRESHOLD = 6 * 1024 * 1024; // Files > 6 MB use resumable 2 MB chunks
+const PARALLEL_WORKERS = 3;
 const $ = (id) => document.getElementById(id);
 
 function fmtBytes(bytes) {
@@ -45,7 +47,7 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.remove("show"), 2800);
 }
 
-/* ---------- Lightweight Pure-JS SHA-256 (works over HTTP without crypto.subtle!) ---------- */
+/* ---------- Pure-JS SHA-256 (works even over local HTTP!) ---------- */
 function sha256Bytes(bytes) {
   const K = new Uint32Array([
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -63,7 +65,7 @@ function sha256Bytes(bytes) {
   const len = bytes.length;
   const bitLenHi = Math.floor((len * 8) / 0x100000000);
   const bitLenLo = (len * 8) >>> 0;
-  const paddedLen = ((len + 9 + 63) & ~63);
+  const paddedLen = (len + 9 + 63) & ~63;
   const msg = new Uint8Array(paddedLen);
   msg.set(bytes);
   msg[len] = 0x80;
@@ -97,8 +99,7 @@ function sha256Bytes(bytes) {
 }
 
 async function computeE2eSha256(file) {
-  // Compute client-side SHA-256 for files up to 50 MB so mobile memory stays snappy
-  if (file.size > 50 * 1024 * 1024) return null;
+  if (file.size > 40 * 1024 * 1024) return null;
   try {
     const buf = await file.arrayBuffer();
     if (window.crypto && window.crypto.subtle) {
@@ -120,7 +121,24 @@ function showLockScreen(message = "") {
   $("pin-error").textContent = message;
 }
 
-/* ---------- Secure PIN -> HttpOnly Cookie + Token Exchange ---------- */
+function applyAuthPayload(data) {
+  mState.token = data.token;
+  mState.clientId = data.client_id;
+  mState.pcName = data.pc_name;
+  mState.deviceName = data.device_name;
+  mState.deviceKind = data.kind || "phone";
+  mState.autoAccept = data.auto_accept;
+  mState.sharedFiles = data.shared_files || [];
+  mState.textDrops = data.text_drops || [];
+  sessionStorage.setItem("aerodrop_token", mState.token);
+  if (data.trusted && data.trusted.device_id && data.trusted.secret) {
+    localStorage.setItem("aerodrop_trusted_id", data.trusted.device_id);
+    localStorage.setItem("aerodrop_trusted_secret", data.trusted.secret);
+  }
+  enterPairedApp();
+}
+
+/* ---------- Auth: PIN Exchange or Trusted 30-Day Reconnect ---------- */
 
 async function exchangePinForToken(pin) {
   const cleanPin = (pin || "").replace(/\D/g, "");
@@ -129,12 +147,13 @@ async function exchangePinForToken(pin) {
     return;
   }
   $("pin-error").textContent = "";
+  const remember = Boolean($("remember-device") && $("remember-device").checked);
 
   const res = await fetch("/api/mobile/auth", {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pin: cleanPin, name: mState.deviceName }),
+    body: JSON.stringify({ pin: cleanPin, name: mState.deviceName, remember }),
   });
 
   if (!res.ok) {
@@ -148,29 +167,37 @@ async function exchangePinForToken(pin) {
   }
 
   const data = await res.json();
-  mState.token = data.token;
-  mState.clientId = data.client_id;
-  mState.pcName = data.pc_name;
-  mState.deviceName = data.device_name;
-  mState.deviceKind = data.kind || "phone";
-  mState.autoAccept = data.auto_accept;
-  mState.sharedFiles = data.shared_files || [];
-  mState.textDrops = data.text_drops || [];
-
-  sessionStorage.setItem("aerodrop_token", mState.token);
   if (location.search.includes("pin=")) {
     history.replaceState(null, "", "/mobile");
   }
+  applyAuthPayload(data);
+}
 
-  enterPairedApp();
+async function tryTrustedReconnect() {
+  const devId = localStorage.getItem("aerodrop_trusted_id");
+  const secret = localStorage.getItem("aerodrop_trusted_secret");
+  if (!devId || !secret) return false;
+  const res = await fetch("/api/mobile/auth-trusted", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ device_id: devId, secret }),
+  });
+  if (!res.ok) {
+    localStorage.removeItem("aerodrop_trusted_id");
+    localStorage.removeItem("aerodrop_trusted_secret");
+    return false;
+  }
+  applyAuthPayload(await res.json());
+  toast("Reconnected as Trusted Device ✓");
+  return true;
 }
 
 async function resumeSession() {
   const headers = mState.token ? { Authorization: `Bearer ${mState.token}` } : {};
   const res = await fetch("/api/mobile/info", { credentials: "same-origin", headers });
   if (!res.ok) {
-    showLockScreen("");
-    return false;
+    return await tryTrustedReconnect();
   }
   const data = await res.json();
   mState.clientId = data.client_id;
@@ -222,6 +249,8 @@ function connectMobileWS() {
       return;
     }
     if (ev.code === 4002) {
+      localStorage.removeItem("aerodrop_trusted_id");
+      localStorage.removeItem("aerodrop_trusted_secret");
       showLockScreen("Disconnected by Windows PC. Rescan QR to pair again.");
       return;
     }
@@ -252,13 +281,10 @@ function connectMobileWS() {
   };
 }
 
-// Recover instantly when returning from iOS Photos / Files picker or screen wake
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && $("mobile-app").style.display !== "none") {
     refreshSharedFiles();
-    if (!mState.ws || mState.ws.readyState !== WebSocket.OPEN) {
-      connectMobileWS();
-    }
+    if (!mState.ws || mState.ws.readyState !== WebSocket.OPEN) connectMobileWS();
   }
 });
 
@@ -266,7 +292,8 @@ async function refreshSharedFiles() {
   const headers = mState.token ? { Authorization: `Bearer ${mState.token}` } : {};
   const res = await fetch("/api/mobile/shared", { credentials: "same-origin", headers });
   if (res.status === 401) {
-    showLockScreen("Session expired. Please pair again.");
+    const ok = await tryTrustedReconnect();
+    if (!ok) showLockScreen("Session expired. Please pair again.");
     return;
   }
   if (res.ok) {
@@ -276,7 +303,7 @@ async function refreshSharedFiles() {
   }
 }
 
-/* ---------- Rendering (Zero Tokens in Download / Image URLs via HttpOnly Cookie!) ---------- */
+/* ---------- Rendering ---------- */
 
 function renderShared() {
   const list = $("pc-shared-list");
@@ -353,7 +380,165 @@ function renderTextDrops() {
   });
 }
 
-/* ---------- Streaming File Uploads with True E2E SHA-256 ---------- */
+/* ---------- Resumable Chunked Upload (Files > 6 MB) & Fast Single-Shot Upload ---------- */
+
+async function uploadResumableFile(file, statusEl, fillEl, offerId, uploadToken) {
+  const authHeaders = mState.token ? { Authorization: `Bearer ${mState.token}` } : {};
+  const initHeaders = { "Content-Type": "application/json", ...authHeaders };
+  if (offerId) {
+    initHeaders["X-Offer-Id"] = offerId;
+    initHeaders["X-Transfer-Token"] = uploadToken;
+  }
+
+  statusEl.textContent = "Starting resumable...";
+  const initRes = await fetch("/api/mobile/upload/init", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: initHeaders,
+    body: JSON.stringify({
+      filename: file.name,
+      size: file.size,
+      sender_name: mState.deviceName,
+    }),
+  });
+  if (!initRes.ok) {
+    statusEl.textContent = initRes.status === 507 ? "Disk Full" : "Init Failed";
+    statusEl.classList.add("err");
+    return false;
+  }
+
+  const { upload_id, chunk_size } = await initRes.json();
+  let offset = 0;
+  const started = performance.now();
+
+  while (offset < file.size) {
+    const end = Math.min(file.size, offset + chunk_size);
+    const slice = file.slice(offset, end);
+    let sent = false;
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        const patchRes = await fetch(`/api/mobile/upload/${encodeURIComponent(upload_id)}`, {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { ...authHeaders, "Upload-Offset": String(offset) },
+          body: slice,
+        });
+        if (patchRes.ok) {
+          offset = end;
+          const pct = Math.min(99, Math.round((offset / file.size) * 100));
+          const sec = Math.max(0.05, (performance.now() - started) / 1000);
+          statusEl.textContent = `${pct}% · ${fmtBytes(offset / sec)}/s`;
+          fillEl.style.width = `${pct}%`;
+          sent = true;
+          break;
+        }
+        if (patchRes.status === 409) {
+          // Query server offset and resync
+          const headRes = await fetch(`/api/mobile/upload/${encodeURIComponent(upload_id)}`, {
+            method: "HEAD",
+            credentials: "same-origin",
+            headers: authHeaders,
+          });
+          if (headRes.ok) {
+            offset = Number(headRes.headers.get("Upload-Offset") || 0);
+            sent = true;
+            break;
+          }
+        }
+      } catch (_) {
+        statusEl.textContent = `Reconnecting (${attempt + 1}/5)...`;
+        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+        try {
+          const headRes = await fetch(`/api/mobile/upload/${encodeURIComponent(upload_id)}`, {
+            method: "HEAD",
+            credentials: "same-origin",
+            headers: authHeaders,
+          });
+          if (headRes.ok) {
+            offset = Number(headRes.headers.get("Upload-Offset") || offset);
+          }
+        } catch (_) {}
+      }
+    }
+
+    if (!sent) {
+      statusEl.textContent = "Interrupted";
+      statusEl.classList.add("err");
+      return false;
+    }
+  }
+
+  statusEl.textContent = "Finalizing...";
+  const compRes = await fetch(`/api/mobile/upload/${encodeURIComponent(upload_id)}/complete`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...authHeaders },
+    body: JSON.stringify({}),
+  });
+  if (compRes.ok) {
+    statusEl.textContent = "Resumable ✓";
+    statusEl.classList.add("done");
+    fillEl.style.width = "100%";
+    return true;
+  }
+  statusEl.textContent = "Verify Failed";
+  statusEl.classList.add("err");
+  return false;
+}
+
+async function uploadSingleFile(file, statusEl, fillEl, offerId, uploadToken) {
+  statusEl.textContent = "Hashing...";
+  const fileSha = await computeE2eSha256(file);
+  statusEl.textContent = "0%";
+
+  return await new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    const started = performance.now();
+
+    xhr.open("POST", "/api/mobile/upload");
+    xhr.withCredentials = true;
+    if (mState.token) xhr.setRequestHeader("Authorization", `Bearer ${mState.token}`);
+    xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+    xhr.setRequestHeader("X-File-Size", String(file.size));
+    xhr.setRequestHeader("X-Client-Name", encodeURIComponent(mState.deviceName));
+    if (fileSha) xhr.setRequestHeader("X-Content-SHA256", fileSha);
+    if (offerId) {
+      xhr.setRequestHeader("X-Offer-Id", offerId);
+      xhr.setRequestHeader("X-Transfer-Token", uploadToken);
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+        const sec = Math.max(0.05, (performance.now() - started) / 1000);
+        statusEl.textContent = `${pct}% · ${fmtBytes(ev.loaded / sec)}/s`;
+        fillEl.style.width = `${pct}%`;
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        statusEl.textContent = fileSha ? "E2E Verified ✓" : "Sent ✓";
+        statusEl.classList.add("done");
+        fillEl.style.width = "100%";
+        resolve(true);
+      } else {
+        statusEl.textContent = xhr.status === 401 ? "Session Expired" : xhr.status === 507 ? "Disk Full" : "Failed";
+        statusEl.classList.add("err");
+        resolve(false);
+      }
+    };
+
+    xhr.onerror = () => {
+      statusEl.textContent = "Network Error";
+      statusEl.classList.add("err");
+      resolve(false);
+    };
+
+    xhr.send(file);
+  });
+}
 
 async function sendFilesToPC(files) {
   if (!files.length) return;
@@ -393,73 +578,42 @@ async function sendFilesToPC(files) {
   }
 
   const queue = $("upload-queue");
-
-  for (const file of files) {
+  const jobs = files.map((file) => {
     const item = document.createElement("div");
     item.className = "q-item";
     item.innerHTML = `
       <div class="q-top">
         <span class="q-name">${escapeHtml(file.name)}</span>
-        <span class="q-status">Hashing...</span>
+        <span class="q-status">Queued</span>
       </div>
       <div class="q-bar"><div class="q-fill" style="width:0%"></div></div>
     `;
     queue.prepend(item);
+    return {
+      file,
+      statusEl: item.querySelector(".q-status"),
+      fillEl: item.querySelector(".q-fill"),
+    };
+  });
 
-    const statusEl = item.querySelector(".q-status");
-    const fillEl = item.querySelector(".q-fill");
+  // 3-worker parallel upload pool for 3x faster camera rolls!
+  let cursor = 0;
+  let okCount = 0;
+  const concurrency = Math.min(PARALLEL_WORKERS, jobs.length);
 
-    const fileSha = await computeE2eSha256(file);
-    statusEl.textContent = "0%";
-
-    await new Promise((resolve) => {
-      const xhr = new XMLHttpRequest();
-      const started = performance.now();
-
-      xhr.open("POST", "/api/mobile/upload");
-      xhr.withCredentials = true;
-      if (mState.token) xhr.setRequestHeader("Authorization", `Bearer ${mState.token}`);
-      xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
-      xhr.setRequestHeader("X-File-Size", String(file.size));
-      xhr.setRequestHeader("X-Client-Name", encodeURIComponent(mState.deviceName));
-      if (fileSha) xhr.setRequestHeader("X-Content-SHA256", fileSha);
-      if (offerId) {
-        xhr.setRequestHeader("X-Offer-Id", offerId);
-        xhr.setRequestHeader("X-Transfer-Token", uploadToken);
-      }
-
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && ev.total > 0) {
-          const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
-          const sec = Math.max(0.05, (performance.now() - started) / 1000);
-          statusEl.textContent = `${pct}% · ${fmtBytes(ev.loaded / sec)}/s`;
-          fillEl.style.width = `${pct}%`;
-        }
-      };
-
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          statusEl.textContent = fileSha ? "E2E Verified ✓" : "Sent ✓";
-          statusEl.classList.add("done");
-          fillEl.style.width = "100%";
-        } else {
-          statusEl.textContent = xhr.status === 401 ? "Session Expired" : xhr.status === 507 ? "Disk Full" : "Failed";
-          statusEl.classList.add("err");
-        }
-        resolve();
-      };
-
-      xhr.onerror = () => {
-        statusEl.textContent = "Network Error";
-        statusEl.classList.add("err");
-        resolve();
-      };
-
-      xhr.send(file);
-    });
+  async function worker() {
+    while (cursor < jobs.length) {
+      const job = jobs[cursor++];
+      const ok =
+        job.file.size > RESUMABLE_THRESHOLD
+          ? await uploadResumableFile(job.file, job.statusEl, job.fillEl, offerId, uploadToken)
+          : await uploadSingleFile(job.file, job.statusEl, job.fillEl, offerId, uploadToken);
+      if (ok) okCount++;
+    }
   }
 
-  toast(`Sent ${files.length} file${files.length === 1 ? "" : "s"} to ${mState.pcName}!`);
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  toast(`Sent ${okCount}/${files.length} file${files.length === 1 ? "" : "s"} to ${mState.pcName}!`);
 }
 
 /* ---------- Events ---------- */
@@ -517,6 +671,5 @@ $("btn-m-send-text").addEventListener("click", async () => {
     await exchangePinForToken(urlPin);
     return;
   }
-  // Try HttpOnly cookie or saved session token
   await resumeSession();
 })();

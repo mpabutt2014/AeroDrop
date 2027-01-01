@@ -1,9 +1,12 @@
-/* AeroDrop v2.0 Modern Desktop Client (Direct Mode, Heartbeat, Staging Progress, Receiving Privacy) */
+/* AeroDrop v3.0 Desktop Client (Folder Drops, Clipboard/Screenshot Beam, Trusted Devices, Inline Thumbnails & Verified Auto-Updater) */
 
 const state = {
   device: null,
+  security: null,
   pairing: null,
   direct: null,
+  clipboard: null,
+  updateInfo: null,
   peers: [],
   phones: [],
   shared_files: [],
@@ -12,7 +15,7 @@ const state = {
   text_drops: [],
   activeOfferId: null,
   activeOfferIp: null,
-  pairMode: "wifi", // "wifi" | "direct"
+  pairMode: "wifi",
   ws: null,
   heartbeatTimer: null,
   stagingXhr: null,
@@ -80,13 +83,14 @@ function applyTheme(theme) {
       : `<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>`;
 }
 
-/* ---------- API & WebSocket Sync with Heartbeat ---------- */
+/* ---------- API & WebSocket Sync ---------- */
 
 async function fetchState(refresh = false) {
   const res = await fetch(refresh ? "/api/state?refresh=true" : "/api/state");
   if (!res.ok) return;
   const data = await res.json();
   state.device = data.device;
+  state.security = data.security;
   state.pairing = data.pairing;
   state.direct = data.direct;
   state.peers = data.peers || [];
@@ -95,9 +99,7 @@ async function fetchState(refresh = false) {
   state.transfers = data.transfers || [];
   state.pending_offers = data.pending_offers || [];
   state.text_drops = data.text_drops || [];
-  if (state.direct && state.direct.active) {
-    state.pairMode = "direct";
-  }
+  if (state.direct && state.direct.active) state.pairMode = "direct";
   applyTheme(state.device.theme);
   renderAll();
 }
@@ -152,6 +154,9 @@ function connectWebSocket() {
         showToast(`Text received from ${msg.drop.sender_name}`);
       }
       renderTextDrops();
+    } else if (msg.type === "clipboard_item") {
+      state.clipboard = msg.item;
+      renderClipboardBanner();
     }
   };
 }
@@ -191,6 +196,30 @@ function renderAll() {
   renderTransfers();
   renderTextDrops();
   renderOfferModal();
+  renderTrustedDevicesInSettings();
+}
+
+function renderClipboardBanner() {
+  const banner = $("clipboard-banner");
+  const item = state.clipboard;
+  if (!item) {
+    banner.style.display = "none";
+    return;
+  }
+  banner.style.display = "flex";
+  const thumb = $("clip-thumb");
+  if (item.kind === "image") {
+    $("clip-title").textContent = "Screenshot Detected in Clipboard";
+    $("clip-preview").textContent = `${item.name} · ${formatBytes(item.size)}`;
+    thumb.src = `/api/clipboard/preview?t=${Date.now()}`;
+    thumb.style.display = "block";
+    $("btn-beam-clipboard").textContent = "Beam Screenshot";
+  } else {
+    $("clip-title").textContent = "Copied Text Detected";
+    $("clip-preview").textContent = item.preview || item.text || "";
+    thumb.style.display = "none";
+    $("btn-beam-clipboard").textContent = "Beam Text";
+  }
 }
 
 function setPairMode(mode) {
@@ -281,7 +310,7 @@ function renderConnectedPhones() {
       <div class="connected-row">
         <div>
           <strong>${escapeHtml(p.name)}</strong>
-          <small>${escapeHtml(p.ip)} · Cookie Session Active</small>
+          <small>${escapeHtml(p.ip)} · Session Active</small>
         </div>
         <button class="btn btn-danger btn-sm" data-revoke="${escapeHtml(p.id)}">Revoke</button>
       </div>`
@@ -292,6 +321,35 @@ function renderConnectedPhones() {
     btn.addEventListener("click", async () => {
       await fetch(`/api/phones/${btn.dataset.revoke}/revoke`, { method: "POST" });
       showToast("Device session revoked");
+    });
+  });
+}
+
+function renderTrustedDevicesInSettings() {
+  const box = $("settings-trusted-box");
+  const list = $("settings-trusted-list");
+  const trusted = (state.security && state.security.trusted_devices) || [];
+  if (!trusted.length) {
+    box.style.display = "none";
+    list.innerHTML = "";
+    return;
+  }
+  box.style.display = "block";
+  list.innerHTML = trusted
+    .map(
+      (d) => `
+      <div class="trusted-row">
+        <span><strong>${escapeHtml(d.name)}</strong> (${escapeHtml(d.kind)})</span>
+        <button class="btn btn-danger btn-sm" data-revoke-trusted="${escapeHtml(d.device_id)}">Revoke</button>
+      </div>`
+    )
+    .join("");
+
+  list.querySelectorAll("[data-revoke-trusted]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await fetch(`/api/trusted/${encodeURIComponent(btn.dataset.revokeTrusted)}`, { method: "DELETE" });
+      showToast("Trusted device removed");
+      fetchState(false);
     });
   });
 }
@@ -330,7 +388,7 @@ function renderRadar() {
     el.className = `device-bubble kind-${dev.targetType}`;
     el.style.left = `${x}px`;
     el.style.top = `${y}px`;
-    el.title = `Click to send files to ${dev.name}, or drag & drop files here`;
+    el.title = `Click to send files to ${dev.name}, or drag & drop files/folders here`;
 
     el.innerHTML = `
       <div class="bubble-circle">${deviceIconSvg(dev.targetType)}</div>
@@ -345,13 +403,13 @@ function renderRadar() {
       el.classList.add("drop-hover");
     });
     el.addEventListener("dragleave", () => el.classList.remove("drop-hover"));
-    el.addEventListener("drop", (e) => {
+    el.addEventListener("drop", async (e) => {
       e.preventDefault();
       e.stopPropagation();
       el.classList.remove("drop-hover");
       $("global-dropzone").classList.remove("drag-active");
-      const files = Array.from(e.dataTransfer.files || []);
-      if (files.length) uploadDroppedFiles(files, dev.targetType, dev.id, dev.name);
+      const items = await extractDroppedItems(e.dataTransfer);
+      if (items.length) uploadDroppedEntries(items, dev.targetType, dev.id, dev.name);
     });
 
     orbit.appendChild(el);
@@ -366,12 +424,12 @@ function renderSharedFiles() {
   if (!state.shared_files.length) {
     strip.innerHTML = "";
     clearBtn.style.display = "none";
-    sub.textContent = "Drag files here, click Share Files (zero-copy), or right-click any file in Explorer";
+    sub.textContent = "Drag files or folders here, pick below, or right-click in Explorer";
     return;
   }
 
   clearBtn.style.display = "inline-flex";
-  sub.textContent = `${state.shared_files.length} file${state.shared_files.length === 1 ? "" : "s"} ready for paired phones`;
+  sub.textContent = `${state.shared_files.length} item${state.shared_files.length === 1 ? "" : "s"} ready for paired phones`;
 
   strip.innerHTML = state.shared_files
     .map(
@@ -399,7 +457,7 @@ function renderTransfers() {
   badge.textContent = String(activeCount);
 
   if (!state.transfers.length) {
-    list.innerHTML = `<div class="empty-state">No file transfers yet. Drop a file or send from your phone!</div>`;
+    list.innerHTML = `<div class="empty-state">No file transfers yet. Drop a file/folder or send from your phone!</div>`;
     return;
   }
 
@@ -422,9 +480,13 @@ function renderTransfers() {
       let shaBadge = "";
       if (t.status === "done" && t.sha256_short) {
         shaBadge = t.sha256_verified
-          ? `<span class="sha-pill" data-copy-sha="${escapeHtml(t.sha256)}" title="End-to-end SHA-256 verified! Click to copy full hash">✓ E2E SHA-256 ${escapeHtml(t.sha256_short)}…</span>`
-          : `<span class="sha-pill local-only" data-copy-sha="${escapeHtml(t.sha256)}" title="SHA-256 recorded locally. Click to copy full hash">SHA-256 ${escapeHtml(t.sha256_short)}…</span>`;
+          ? `<span class="sha-pill" data-copy-sha="${escapeHtml(t.sha256)}" title="End-to-end SHA-256 verified! Click to copy">✓ E2E SHA-256 ${escapeHtml(t.sha256_short)}…</span>`
+          : `<span class="sha-pill local-only" data-copy-sha="${escapeHtml(t.sha256)}" title="SHA-256 recorded locally. Click to copy">SHA-256 ${escapeHtml(t.sha256_short)}…</span>`;
       }
+
+      const thumbHtml = t.has_thumb
+        ? `<img class="transfer-thumb" src="/api/transfers/${encodeURIComponent(t.id)}/thumb" alt="" loading="lazy" />`
+        : "";
 
       const actions =
         t.status === "done" && t.saved_path
@@ -437,10 +499,13 @@ function renderTransfers() {
       return `
         <div class="transfer-card">
           <div class="transfer-top">
-            <div>
-              <div class="transfer-name">${escapeHtml(t.filename)}</div>
-              <div class="transfer-meta">${dirArrow} ${escapeHtml(t.peer_name)} · ${formatBytes(t.size)}${speed}</div>
-              ${shaBadge}
+            <div class="transfer-row-flex">
+              ${thumbHtml}
+              <div>
+                <div class="transfer-name">${escapeHtml(t.filename)}</div>
+                <div class="transfer-meta">${dirArrow} ${escapeHtml(t.peer_name)} · ${formatBytes(t.size)}${speed}</div>
+                ${shaBadge}
+              </div>
             </div>
             <span class="transfer-status status-${t.status}">${statusLabel}</span>
           </div>
@@ -538,7 +603,53 @@ function renderOfferModal() {
         `<div class="offer-file-row"><span>${escapeHtml(f.name)}</span><span style="color:var(--text-muted)">${formatBytes(f.size)}</span></div>`
     )
     .join("");
+  $("btn-offer-trust").style.display =
+    offer.sender_kind === "pc" && offer.sender_device_id ? "inline-flex" : "none";
   modal.style.display = "flex";
+}
+
+/* ---------- Recursive Folder Drag-and-Drop Helper ---------- */
+
+async function readEntryRecursively(entry, prefix = "") {
+  if (entry.isFile) {
+    return await new Promise((resolve) => {
+      entry.file(
+        (file) => resolve([{ file, relPath: prefix ? `${prefix}/${file.name}` : file.name }]),
+        () => resolve([])
+      );
+    });
+  }
+  if (entry.isDirectory) {
+    const reader = entry.createReader();
+    const out = [];
+    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    while (true) {
+      const batch = await new Promise((resolve) => reader.readEntries(resolve, () => resolve([])));
+      if (!batch.length) break;
+      for (const child of batch) {
+        const sub = await readEntryRecursively(child, nextPrefix);
+        out.push(...sub);
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+async function extractDroppedItems(dataTransfer) {
+  const items = Array.from(dataTransfer.items || []);
+  const results = [];
+  if (items.length && typeof items[0].webkitGetAsEntry === "function") {
+    for (const item of items) {
+      const entry = item.webkitGetAsEntry();
+      if (entry) {
+        const found = await readEntryRecursively(entry, "");
+        results.push(...found);
+      }
+    }
+    if (results.length) return results;
+  }
+  return Array.from(dataTransfer.files || []).map((file) => ({ file, relPath: file.name }));
 }
 
 /* ---------- Actions ---------- */
@@ -546,6 +657,41 @@ function renderOfferModal() {
 function switchTab(tabName) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabName));
   document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${tabName}`));
+}
+
+async function checkUpdates(silent = false) {
+  const res = await fetch("/api/updates/check");
+  if (!res.ok) return;
+  const info = await res.json();
+  state.updateInfo = info;
+  const btn = $("btn-update-banner");
+  if (info.update_available) {
+    btn.textContent = `↑ Update v${info.latest_version}`;
+    btn.style.display = "inline-flex";
+    if (!silent) showToast(`AeroDrop v${info.latest_version} is available!`);
+  } else {
+    btn.style.display = "none";
+    if (!silent) showToast(info.ok ? `You're up to date (v${info.current_version})` : "Could not check for updates");
+  }
+}
+
+async function installUpdate() {
+  if (!state.updateInfo || !state.updateInfo.update_available) return;
+  showToast("Downloading & verifying SHA-256 update...");
+  const res = await fetch("/api/updates/install", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      exe_url: state.updateInfo.exe_url,
+      sums_url: state.updateInfo.sums_url,
+    }),
+  });
+  const data = await res.json();
+  if (data.ok) {
+    showToast("Verified! Launching AeroDrop installer...");
+  } else {
+    showToast(data.error || "Update failed");
+  }
 }
 
 async function runFirewallHelper() {
@@ -561,10 +707,7 @@ async function pickNativeFiles(targetType = "phone", targetId = null, targetName
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ target_type: targetType, target_id: targetId }),
   });
-  if (!res.ok) {
-    showToast("Could not share selected files");
-    return;
-  }
+  if (!res.ok) { showToast("Could not share selected files"); return; }
   const data = await res.json();
   if (data.selected > 0) {
     if (targetType === "pc") {
@@ -576,7 +719,20 @@ async function pickNativeFiles(targetType = "phone", targetId = null, targetName
   }
 }
 
-async function uploadDroppedFiles(files, targetType = "phone", targetId = null, targetName = "") {
+async function pickNativeFolderShare() {
+  const res = await fetch("/api/dialog/pick-folder-share", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target_type: "phone" }),
+  });
+  if (!res.ok) { showToast("Could not share folder"); return; }
+  const data = await res.json();
+  if (data.selected > 0) {
+    showToast(`Packed folder as ${data.file.name} — ready on phone!`);
+  }
+}
+
+async function uploadDroppedEntries(entries, targetType = "phone", targetId = null, targetName = "") {
   state.stagingCancelled = false;
   const bar = $("staging-bar");
   const fill = $("staging-fill");
@@ -584,10 +740,10 @@ async function uploadDroppedFiles(files, targetType = "phone", targetId = null, 
   bar.style.display = "block";
 
   let sentCount = 0;
-  for (let idx = 0; idx < files.length; idx++) {
+  for (let idx = 0; idx < entries.length; idx++) {
     if (state.stagingCancelled) break;
-    const file = files[idx];
-    label.textContent = `Preparing ${file.name} (${idx + 1}/${files.length}) — 0%`;
+    const { file, relPath } = entries[idx];
+    label.textContent = `Preparing ${relPath} (${idx + 1}/${entries.length}) — 0%`;
     fill.style.width = "0%";
 
     const ok = await new Promise((resolve) => {
@@ -595,6 +751,7 @@ async function uploadDroppedFiles(files, targetType = "phone", targetId = null, 
       state.stagingXhr = xhr;
       xhr.open("POST", "/api/desktop/stage-upload");
       xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+      xhr.setRequestHeader("X-Relative-Path", encodeURIComponent(relPath));
       xhr.setRequestHeader("X-Target-Type", targetType);
       xhr.setRequestHeader("X-Target-Id", targetId || "");
 
@@ -602,7 +759,7 @@ async function uploadDroppedFiles(files, targetType = "phone", targetId = null, 
         if (ev.lengthComputable && ev.total > 0) {
           const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
           fill.style.width = `${pct}%`;
-          label.textContent = `Preparing ${file.name} (${idx + 1}/${files.length}) — ${pct}%`;
+          label.textContent = `Preparing ${relPath} (${idx + 1}/${entries.length}) — ${pct}%`;
         }
       };
       xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
@@ -615,10 +772,7 @@ async function uploadDroppedFiles(files, targetType = "phone", targetId = null, 
   }
 
   bar.style.display = "none";
-  if (state.stagingCancelled) {
-    showToast("File staging cancelled");
-    return;
-  }
+  if (state.stagingCancelled) { showToast("Staging cancelled"); return; }
   if (sentCount > 0) {
     if (targetType === "pc") {
       showToast(`Offering ${sentCount} file(s) to ${targetName}...`);
@@ -629,7 +783,7 @@ async function uploadDroppedFiles(files, targetType = "phone", targetId = null, 
   }
 }
 
-/* ---------- Events ---------- */
+/* ---------- Event Listeners ---------- */
 
 document.querySelectorAll(".tab").forEach((tab) => {
   tab.addEventListener("click", () => switchTab(tab.dataset.tab));
@@ -637,6 +791,23 @@ document.querySelectorAll(".tab").forEach((tab) => {
 
 $("mode-wifi-btn").addEventListener("click", () => setPairMode("wifi"));
 $("mode-direct-btn").addEventListener("click", () => setPairMode("direct"));
+$("btn-update-banner").addEventListener("click", installUpdate);
+$("btn-check-updates").addEventListener("click", () => checkUpdates(false));
+
+$("btn-beam-clipboard").addEventListener("click", async () => {
+  const res = await fetch("/api/clipboard/beam", { method: "POST" });
+  if (res.ok) {
+    const data = await res.json();
+    showToast(data.kind === "image" ? "Screenshot ready on paired phone!" : "Copied text beamed to phone!");
+    state.clipboard = null;
+    renderClipboardBanner();
+  }
+});
+
+$("btn-dismiss-clipboard").addEventListener("click", () => {
+  state.clipboard = null;
+  renderClipboardBanner();
+});
 
 $("btn-start-direct").addEventListener("click", async () => {
   const btn = $("btn-start-direct");
@@ -648,11 +819,7 @@ $("btn-start-direct").addEventListener("click", async () => {
     const data = await res.json();
     state.direct = data.direct;
     renderAll();
-    if (data.ok) {
-      showToast(`Direct Mode active: ${data.direct.ssid}`);
-    } else {
-      showToast("Could not start Direct Mode");
-    }
+    showToast(data.ok ? `Direct Mode active: ${data.direct.ssid}` : "Could not start Direct Mode");
   } finally {
     btn.disabled = false;
     btn.textContent = "Start Direct Mode";
@@ -697,6 +864,7 @@ $("btn-open-folder").addEventListener("click", () =>
 );
 
 $("btn-pick-files").addEventListener("click", () => pickNativeFiles("phone", null));
+$("btn-pick-folder").addEventListener("click", pickNativeFolderShare);
 
 $("btn-clear-shared").addEventListener("click", async () => {
   await fetch("/api/shared/clear", { method: "POST" });
@@ -754,6 +922,13 @@ $("btn-offer-accept").addEventListener("click", async () => {
   switchTab("transfers");
 });
 
+$("btn-offer-trust").addEventListener("click", async () => {
+  if (!state.activeOfferId) return;
+  await fetch(`/api/offers/${state.activeOfferId}/accept-trust`, { method: "POST" });
+  showToast("Accepted & added PC to Trusted Devices");
+  switchTab("transfers");
+});
+
 $("btn-offer-decline").addEventListener("click", async () => {
   if (!state.activeOfferId) return;
   await fetch(`/api/offers/${state.activeOfferId}/decline`, { method: "POST" });
@@ -777,6 +952,8 @@ $("btn-settings").addEventListener("click", () => {
   $("setting-auto-peers").checked = state.device.auto_accept_peers;
   $("setting-sound").checked = state.device.sound_enabled;
   $("setting-tray").checked = state.device.tray_enabled;
+  $("setting-clipboard-sync").checked = state.device.clipboard_sync_enabled;
+  renderTrustedDevicesInSettings();
   $("settings-modal").style.display = "flex";
 });
 
@@ -803,6 +980,7 @@ $("btn-save-settings").addEventListener("click", async () => {
       auto_accept_peers: $("setting-auto-peers").checked,
       sound_enabled: $("setting-sound").checked,
       tray_enabled: $("setting-tray").checked,
+      clipboard_sync_enabled: $("setting-clipboard-sync").checked,
     }),
   });
   closeSettings();
@@ -815,13 +993,14 @@ let dragDepth = 0;
 dz.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; dz.classList.add("drag-active"); });
 dz.addEventListener("dragover", (e) => e.preventDefault());
 dz.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) dz.classList.remove("drag-active"); });
-dz.addEventListener("drop", (e) => {
+dz.addEventListener("drop", async (e) => {
   e.preventDefault();
   dragDepth = 0;
   dz.classList.remove("drag-active");
-  const files = Array.from(e.dataTransfer.files || []);
-  if (files.length) uploadDroppedFiles(files, "phone", null);
+  const entries = await extractDroppedItems(e.dataTransfer);
+  if (entries.length) uploadDroppedEntries(entries, "phone", null);
 });
 
 window.addEventListener("resize", () => renderRadar());
 connectWebSocket();
+setTimeout(() => checkUpdates(true), 4000);

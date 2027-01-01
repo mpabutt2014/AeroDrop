@@ -79,7 +79,7 @@ def _detect_running_instance() -> Optional[int]:
 
 
 def _forward_send_files(port: int, paths: List[str]) -> None:
-    valid = [str(Path(p).resolve()) for p in paths if Path(p).is_file()]
+    valid = [str(Path(p).resolve()) for p in paths if Path(p).exists()]
     if not valid:
         return
     data = json.dumps({"paths": valid}).encode("utf-8")

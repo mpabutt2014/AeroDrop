@@ -40,6 +40,9 @@ jobs:
           python tests/test_aerodrop.py
           python tests/test_bootstrapper.py
           python tests/test_direct_mode.py
+          python tests/test_resumable.py
+          python tests/test_folders_and_trust.py
+          python tests/test_updater.py
 
       - name: Build standalone single-window runner (AeroDrop.exe)
         env:

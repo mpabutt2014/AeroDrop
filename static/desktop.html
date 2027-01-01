@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AeroDrop v2.0 — Local &amp; Offline Direct AirDrop for Windows</title>
+  <title>AeroDrop v3.0 — Local &amp; Offline Direct AirDrop for Windows</title>
   <link rel="stylesheet" href="/static/desktop.css" />
 </head>
 <body>
@@ -21,10 +21,11 @@
         <div>
           <div class="brand-row">
             <span class="brand-title">AeroDrop</span>
-            <span class="shield-pill" title="HttpOnly cookie auth, PIN lockout, and E2E SHA-256 verification active">
+            <span class="shield-pill" title="HttpOnly cookie auth, trusted device keys, resumable uploads, and E2E SHA-256 active">
               <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-              <span>v2.0 Secured</span>
+              <span>v3.0 Secured</span>
             </span>
+            <button class="update-pill" id="btn-update-banner" style="display:none;" title="Click to install verified update">↑ Update Available</button>
           </div>
           <div class="brand-sub">
             <span class="status-dot" id="ws-dot"></span>
@@ -93,14 +94,33 @@
           Listening for nearby AeroDrop PCs · Use Same Wi-Fi or Direct Mode (No Wi-Fi) on the right
         </div>
 
+        <!-- Universal Clipboard & Screenshot Beam Banner -->
+        <div class="clipboard-banner" id="clipboard-banner" style="display:none;">
+          <div class="clip-left">
+            <img id="clip-thumb" class="clip-thumb" style="display:none;" alt="" />
+            <div class="clip-meta">
+              <strong id="clip-title">Clipboard Ready</strong>
+              <span id="clip-preview">---</span>
+            </div>
+          </div>
+          <div class="clip-actions">
+            <button class="btn btn-primary btn-sm" id="btn-beam-clipboard">Beam to Phone</button>
+            <button class="icon-btn" id="btn-dismiss-clipboard" title="Dismiss">&times;</button>
+          </div>
+        </div>
+
         <!-- Bottom Quick Share Dock -->
         <div class="share-dock">
           <div class="share-dock-header">
             <div>
               <div class="dock-title">Ready for Phone Download</div>
-              <div class="dock-sub" id="shared-count-sub">Drag files here, pick files (zero-copy), or right-click any file in Explorer</div>
+              <div class="dock-sub" id="shared-count-sub">Drag files or folders here, pick below, or right-click in Explorer</div>
             </div>
             <div class="dock-actions">
+              <button class="btn btn-ghost btn-sm" id="btn-pick-folder" title="Share an entire folder recursively">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                <span>Share Folder</span>
+              </button>
               <button class="btn btn-primary" id="btn-pick-files">
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                 <span>Share Files</span>
@@ -274,6 +294,7 @@
         <button class="btn btn-ghost btn-sm" id="btn-offer-block" title="Block this IP from sending future offers">Block IP</button>
         <button class="btn btn-danger" id="btn-offer-decline">Decline</button>
         <button class="btn btn-success" id="btn-offer-accept">Accept</button>
+        <button class="btn btn-primary btn-sm" id="btn-offer-trust" style="display:none;">Accept &amp; Trust</button>
       </div>
     </div>
   </div>
@@ -312,11 +333,24 @@
         <input type="checkbox" id="setting-tray" />
         <span>Keep AeroDrop running in System Tray when window closes</span>
       </label>
+      <label class="toggle-row">
+        <input type="checkbox" id="setting-clipboard-sync" />
+        <span>Universal Clipboard: auto-beam copied text to paired phones</span>
+      </label>
+
+      <div class="trusted-box" id="settings-trusted-box" style="display:none;">
+        <div class="section-mini-title">Trusted Devices</div>
+        <div id="settings-trusted-list" class="trusted-list"></div>
+      </div>
+
       <div class="security-summary">
-        <strong>Security Active:</strong> HttpOnly cookie + 256-bit tokens · 5-attempt PIN lockout · E2E SHA-256 · Peer rate-limiting
+        <strong>v3.0 Security:</strong> Resumable E2E SHA-256 · Trusted device keys · HttpOnly cookies · Verified Auto-Updater
       </div>
       <div class="modal-actions-split">
-        <button class="btn btn-ghost btn-sm" id="btn-firewall-settings">Configure Firewall</button>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-ghost btn-sm" id="btn-firewall-settings">Firewall</button>
+          <button class="btn btn-ghost btn-sm" id="btn-check-updates">Check Updates</button>
+        </div>
         <div class="modal-actions-right">
           <button class="btn btn-ghost" id="btn-cancel-settings">Cancel</button>
           <button class="btn btn-primary" id="btn-save-settings">Save</button>

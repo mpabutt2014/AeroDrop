@@ -33,6 +33,39 @@ OFFER_TTL_SECONDS = 600.0  # 10-minute max lifetime for accepted upload tokens
 DISK_SAFETY_MARGIN_BYTES = 50 * 1024 * 1024  # Keep at least 50 MB free
 
 
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+
+
+def sanitize_relative_parent(rel_path: Optional[str]) -> Optional[Path]:
+    """Return safe relative parent subdirectory or None (blocks traversal & drive letters)."""
+    if not rel_path:
+        return None
+    cleaned = rel_path.replace("\\", "/").strip("/")
+    parts = [p for p in cleaned.split("/") if p]
+    if len(parts) <= 1:
+        return None
+    safe_dirs = []
+    for seg in parts[:-1]:
+        if seg in (".", "..") or ":" in seg:
+            raise ValueError(f"Unsafe relative path segment: {seg}")
+        safe_dirs.append(sanitize_filename(seg))
+    return Path(*safe_dirs) if safe_dirs else None
+
+
+def pack_folder_to_zip(folder: Path, dest_dir: Path) -> Path:
+    """Pack a folder recursively into an uncompressed zip inside dest_dir for fast phone download."""
+    import zipfile
+
+    safe_folder = sanitize_filename(folder.name)
+    out_zip = dest_dir / f"{uuid.uuid4().hex[:8]}_{safe_folder}.zip"
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        for item in sorted(folder.rglob("*")):
+            if item.is_file():
+                rel = item.relative_to(folder.parent).as_posix()
+                zf.write(item, arcname=rel)
+    return out_zip
+
+
 class InsufficientStorageError(OSError):
     """Raised when destination drive lacks enough free space for an incoming transfer."""
 
@@ -163,6 +196,12 @@ class TransferRecord:
         pct = 100.0 if self.status == "done" else (
             min(99.9, (self.transferred / self.size) * 100.0) if self.size > 0 else 0.0
         )
+        has_thumb = bool(
+            self.status == "done"
+            and self.saved_path
+            and Path(self.saved_path).suffix.lower() in IMAGE_EXTS
+            and Path(self.saved_path).exists()
+        )
         return {
             "id": self.transfer_id,
             "direction": self.direction,
@@ -175,6 +214,7 @@ class TransferRecord:
             "speed_bps": round(self.speed_bps, 1),
             "status": self.status,
             "saved_path": self.saved_path,
+            "has_thumb": has_thumb,
             "sha256": self.sha256,
             "sha256_short": self.sha256[:12] if self.sha256 else None,
             "sha256_verified": self.sha256_verified,
@@ -191,6 +231,7 @@ class IncomingOffer:
     sender_ip: str
     files: List[dict]
     total_size: int
+    sender_device_id: str = ""
     decision_event: asyncio.Event = field(default_factory=asyncio.Event)
     decision: Optional[str] = None
     upload_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
@@ -209,6 +250,7 @@ class IncomingOffer:
             "sender_name": self.sender_name,
             "sender_kind": self.sender_kind,
             "sender_ip": self.sender_ip,
+            "sender_device_id": self.sender_device_id,
             "files": self.files,
             "total_size": self.total_size,
             "created_at": self.created_at,
@@ -405,6 +447,7 @@ class TransferManager:
         sender_ip: str,
         files: List[dict],
         auto_accept: bool = False,
+        sender_device_id: str = "",
     ) -> IncomingOffer:
         self.prune_expired_offers()
         total_size = sum(max(0, int(f.get("size", 0) or 0)) for f in files)
@@ -415,6 +458,7 @@ class TransferManager:
             sender_ip=sender_ip,
             files=files,
             total_size=total_size,
+            sender_device_id=sender_device_id,
         )
         if auto_accept:
             offer.decision = "accepted"
@@ -490,6 +534,7 @@ class TransferManager:
         peer_name: str,
         peer_kind: str,
         expected_sha256: Optional[str] = None,
+        relative_path: Optional[str] = None,
     ) -> TransferRecord:
         save_dir = self.config.ensure_save_dir()
 
@@ -505,7 +550,11 @@ class TransferManager:
         except OSError:
             pass
 
-        final_path = unique_destination(save_dir, filename)
+        dest_dir = save_dir
+        sub_parent = sanitize_relative_parent(relative_path)
+        if sub_parent:
+            dest_dir = save_dir / sub_parent
+        final_path = unique_destination(dest_dir, filename)
         part_path = final_path.with_name(f".{final_path.name}.{uuid.uuid4().hex[:6]}.part")
 
         rec = await self.create_transfer(
@@ -648,14 +697,17 @@ class TransferManager:
                                     last_push = now
                                 yield chunk
 
+                    put_headers = {
+                        "X-Transfer-Token": token,
+                        "X-Filename": quote(Path(display_name).name, safe=""),
+                        "X-File-Size": str(path.stat().st_size),
+                        "X-Content-SHA256": file_sha,
+                    }
+                    if "/" in display_name or "\\" in display_name:
+                        put_headers["X-Relative-Path"] = quote(display_name, safe="")
                     put_resp = await client.put(
                         f"{base_url}/api/peer/upload/{offer_id}/{idx}",
-                        headers={
-                            "X-Transfer-Token": token,
-                            "X-Filename": quote(display_name, safe=""),
-                            "X-File-Size": str(path.stat().st_size),
-                            "X-Content-SHA256": file_sha,
-                        },
+                        headers=put_headers,
                         content=file_chunk_generator(path, rec),
                         timeout=httpx.Timeout(None, connect=10.0),
                     )
