@@ -81,7 +81,42 @@ def test_existing_install_detection_and_browser_check() -> None:
     print(f"PASS: test_existing_install_detection_and_browser_check (browser={ok}: {label})")
 
 
+def test_single_window_gui_installer() -> None:
+    """Actually instantiate the Tkinter single-window setup UI and run through all steps."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fake_zip = root / "payload.zip"
+        install_dir = root / "AeroDropGuiTest"
+        with zipfile.ZipFile(fake_zip, "w") as zf:
+            zf.writestr("AeroDropApp.exe", b"MZ_TEST")
+
+        orig_payload = bootstrapper.payload_zip_path
+        orig_shortcuts = bootstrapper.create_shortcuts_and_registry
+        orig_fw = bootstrapper.configure_firewall_silent
+        orig_rt = bootstrapper.install_missing_runtime
+        try:
+            bootstrapper.payload_zip_path = lambda: fake_zip
+            bootstrapper.create_shortcuts_and_registry = lambda *a, **kw: None
+            bootstrapper.configure_firewall_silent = lambda: (True, "Mock Firewall OK")
+            bootstrapper.install_missing_runtime = lambda cb: (True, "Mock Edge Ready")
+
+            rc = bootstrapper.run_single_window_installer(
+                install_dir, passthrough_args=[], auto_launch=False
+            )
+            assert rc == 0, f"GUI installer returned non-zero: {rc}"
+            assert (install_dir / "AeroDropApp.exe").exists()
+            assert (install_dir / "version.txt").read_text(encoding="utf-8").strip() == __version__
+        finally:
+            bootstrapper.payload_zip_path = orig_payload
+            bootstrapper.create_shortcuts_and_registry = orig_shortcuts
+            bootstrapper.configure_firewall_silent = orig_fw
+            bootstrapper.install_missing_runtime = orig_rt
+
+    print("PASS: test_single_window_gui_installer")
+
+
 if __name__ == "__main__":
     test_payload_extraction_and_zip_slip_protection()
     test_existing_install_detection_and_browser_check()
+    test_single_window_gui_installer()
     print("ALL BOOTSTRAPPER TESTS PASSED!")

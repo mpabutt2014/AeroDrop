@@ -406,9 +406,9 @@ def run_single_window_installer(
     root.configure(bg="#091122")
     root.resizable(False, False)
 
-    win_w, win_h = 520, 355
-    sx = (root.winfo_screenwidth() - win_w) // 2
-    sy = (root.winfo_screenheight() - win_h) // 2
+    win_w, win_h = 560, 360
+    sx = max(0, (root.winfo_screenwidth() - win_w) // 2)
+    sy = max(0, (root.winfo_screenheight() - win_h) // 2)
     root.geometry(f"{win_w}x{win_h}+{sx}+{sy}")
 
     ico = icon_path()
@@ -466,7 +466,7 @@ def run_single_window_installer(
         lbl = tk.Label(
             frame,
             text=f"○  {text}",
-            font=("Segoe UI", 10.5),
+            font=("Segoe UI", 11),
             fg="#64748b",
             bg="#091122",
             anchor="w",
@@ -486,7 +486,7 @@ def run_single_window_installer(
     status_lbl = tk.Label(
         frame,
         text="Preparing installation...",
-        font=("Segoe UI", 9.5),
+        font=("Segoe UI", 10),
         fg="#38bdf8",
         bg="#091122",
         anchor="w",
@@ -496,7 +496,10 @@ def run_single_window_installer(
     result_code = {"code": 0}
 
     def ui(fn):
-        root.after(0, fn)
+        try:
+            root.after(0, fn)
+        except Exception:
+            pass
 
     def mark_step(index: int, state: str, detail: Optional[str] = None) -> None:
         base = step_texts[index]
